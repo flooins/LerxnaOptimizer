@@ -1241,6 +1241,14 @@ function Get-SystemProfile {
 
     $s.Appx = @(Get-InstalledAppx)
     $s.HasXbox = [bool]($s.Appx | Where-Object { $_.Name -like 'Microsoft.Xbox*' -or $_.Name -eq 'Microsoft.GamingApp' })
+
+    # Memory Integrity (HVCI, "Core isolation"): service 2 in SecurityServicesRunning
+    $s.HvciRunning = $false
+    try {
+        $dg = Get-CimSafe 'Win32_DeviceGuard' -Namespace 'root/Microsoft/Windows/DeviceGuard' | Select-Object -First 1
+        if ($dg -and (@($dg.SecurityServicesRunning) -contains 2)) { $s.HvciRunning = $true }
+    } catch {}
+
     $s.Health = @()
 
     return $s
@@ -1343,6 +1351,194 @@ function Get-HealthChecks {
             }
         }
     } catch { Write-Log "HEALTH ram check failed: $($_.Exception.Message)" }
+
+    # ---- Antivirus (Defender + anything registered with Security Center) ----
+    try {
+        $avOn = New-Object System.Collections.Generic.List[string]
+        $avGotData = $false
+        $mpOk = $false
+        $defenderActive = $false
+        $defenderAge = -1
+        if (Get-Command Get-MpComputerStatus -ErrorAction SilentlyContinue) {
+            try {
+                $mp = Get-MpComputerStatus -ErrorAction Stop
+                if ($mp) {
+                    $mpOk = $true
+                    $avGotData = $true
+                    if ($mp.AntivirusEnabled -and $mp.RealTimeProtectionEnabled) {
+                        $defenderActive = $true
+                        $avOn.Add('Microsoft Defender')
+                        $upd = $mp.AntivirusSignatureLastUpdated
+                        if ($upd -is [datetime] -and $upd.Year -gt 2000) {
+                            $defenderAge = [int][math]::Floor(((Get-Date) - $upd).TotalDays)
+                        }
+                    }
+                }
+            } catch { Write-Log "HEALTH defender status unavailable: $($_.Exception.Message)" }
+        }
+        # SecurityCenter2 only exists on client Windows (not Server) - Get-CimSafe then returns nothing
+        foreach ($av in @(Get-CimSafe 'AntiVirusProduct' -Namespace 'root/SecurityCenter2' | Where-Object { $_ })) {
+            $avName = ([string]$av.displayName).Trim()
+            if (-not $avName) { continue }
+            if ($mpOk -and $avName -match 'Defender') { continue }   # already read from Get-MpComputerStatus
+            $avGotData = $true
+            try {
+                $st = ConvertFrom-AvProductState ([int]$av.productState)
+                if ($st.RealTimeOn -and -not $avOn.Contains($avName)) { $avOn.Add($avName) }
+            } catch {}
+        }
+        if ($avOn.Count -gt 0) {
+            $verb = if ($avOn.Count -gt 1) { 'are' } else { 'is' }
+            & $add 'OK' "Antivirus: $($avOn -join ', ') $verb on"
+        } elseif ($avGotData) {
+            & $add 'WARN' 'No antivirus protection is turned on - turn on Microsoft Defender in Windows Security > Virus & threat protection'
+        } else {
+            & $add 'INFO' "Antivirus status: Windows doesn't report it on this PC"
+        }
+        if ($defenderActive -and $defenderAge -gt 7) {
+            & $add 'WARN' "Defender virus definitions are $defenderAge days old - update them in Windows Security > Virus & threat protection > Protection updates"
+        }
+    } catch { Write-Log "HEALTH antivirus check failed: $($_.Exception.Message)" }
+
+    # ---- Firewall ----
+    try {
+        if (Get-Command Get-NetFirewallProfile -ErrorAction SilentlyContinue) {
+            $fwProfiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop | Where-Object { $_ })
+            if ($fwProfiles.Count) {
+                # Enabled can be a bool or a GpoBoolean enum depending on the Windows version, so compare as text
+                $fwOff = @($fwProfiles | Where-Object { $e = [string]$_.Enabled; $e -eq 'False' -or $e -eq '0' })
+                if ($fwOff.Count -eq 0) {
+                    & $add 'OK' 'Windows Firewall: on'
+                } else {
+                    $otherFw = @(Get-CimSafe 'FirewallProduct' -Namespace 'root/SecurityCenter2' | Where-Object { $_ -and $_.displayName } |
+                        ForEach-Object { ([string]$_.displayName).Trim() } | Where-Object { $_ -and $_ -notmatch 'Windows Firewall|Windows Defender Firewall|Microsoft Defender Firewall' } | Sort-Object -Unique)
+                    foreach ($p in $fwOff) {
+                        if ($otherFw.Count) {
+                            & $add 'INFO' "Windows Firewall is off for $($p.Name) networks - $($otherFw -join ', ') is handling the firewall instead"
+                        } else {
+                            & $add 'WARN' "Windows Firewall is off for $($p.Name) networks - turn it back on in Windows Security > Firewall & network protection"
+                        }
+                    }
+                }
+            }
+        }
+    } catch { Write-Log "HEALTH firewall check failed: $($_.Exception.Message)" }
+
+    # ---- Restart pending for Windows Update ----
+    try {
+        if ((Test-RegKey 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') -or
+            (Test-RegKey 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending')) {
+            & $add 'WARN' 'Windows is waiting for a restart to finish installing updates - restart before gaming or benchmarking.'
+        }
+    } catch { Write-Log "HEALTH pending restart check failed: $($_.Exception.Message)" }
+
+    # ---- Last Windows update ----
+    try {
+        if (Get-Command Get-HotFix -ErrorAction SilentlyContinue) {
+            # InstalledOn is often empty (and can fail to parse) - skip those
+            $hfDates = @(Get-HotFix -ErrorAction Stop | ForEach-Object { $d = $null; try { $d = $_.InstalledOn } catch {}; if ($d -is [datetime]) { $d } })
+            if ($hfDates.Count) {
+                $newest = $hfDates | Sort-Object -Descending | Select-Object -First 1
+                $hfDays = [int][math]::Floor(((Get-Date) - $newest).TotalDays)
+                if ($hfDays -gt 60) { & $add 'WARN' "Last Windows update was $hfDays days ago - check Windows Update" }
+                else                { & $add 'OK'   "Last Windows update: $($newest.ToString('yyyy-MM-dd'))" }
+            }
+        }
+    } catch { Write-Log "HEALTH windows update check failed: $($_.Exception.Message)" }
+
+    # ---- User Account Control (missing values = Windows default, which is on) ----
+    try {
+        $uacKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+        $lua = Get-RegValue $uacKey 'EnableLUA'
+        $cpba = Get-RegValue $uacKey 'ConsentPromptBehaviorAdmin'
+        if ($null -ne $lua -and [int]$lua -eq 0) {
+            & $add 'WARN' "User Account Control is turned off - Store apps and many games won't start, and the PC is less protected"
+        } elseif ($null -ne $cpba -and [int]$cpba -eq 0) {
+            & $add 'WARN' 'UAC never asks before admin changes - less protected'
+        }
+    } catch { Write-Log "HEALTH uac check failed: $($_.Exception.Message)" }
+
+    # ---- Secure Boot / TPM (anti-cheat + Windows 11 needs) - info only ----
+    if (($Script:Sys -and @($Script:Sys.GameLaunchers).Count -gt 0) -or ($Script:Sys -and $Script:Sys.IsWin11)) {
+        try {
+            # Read from the registry: Confirm-SecureBootUEFI throws on legacy BIOS and needs extra rights
+            $sb = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' 'UEFISecureBootEnabled'
+            if ($null -ne $sb -and [int]$sb -eq 1) {
+                & $add 'OK' 'Secure Boot: on'
+            } elseif ($null -ne $sb) {
+                & $add 'INFO' "Secure Boot is off - some games' anti-cheat (Valorant on Windows 11, Battlefield 6, recent Call of Duty) need it; turn it on in your BIOS"
+            } else {
+                & $add 'INFO' "Secure Boot: not reported (the PC may be in legacy BIOS/CSM mode) - some games' anti-cheat (Valorant on Windows 11, Battlefield 6, recent Call of Duty) need UEFI with Secure Boot"
+            }
+        } catch { Write-Log "HEALTH secure boot check failed: $($_.Exception.Message)" }
+
+        try {
+            $tpm = Get-CimSafe 'Win32_Tpm' -Namespace 'root/cimv2/Security/MicrosoftTpm' | Where-Object { $_ } | Select-Object -First 1
+            if ($tpm) {
+                $tpmVer = ''
+                if ($tpm.SpecVersion) { $tpmVer = ([string]$tpm.SpecVersion).Split(',')[0].Trim() }
+                $tpmLabel = if ($tpmVer) { "TPM $tpmVer" } else { 'TPM' }
+                if ($tpm.IsEnabled_InitialValue -eq $false) {
+                    & $add 'INFO' "$tpmLabel is turned off - Windows 11 and some games' anti-cheat need it; turn it on in your BIOS (fTPM / PTT / Security Device)"
+                } elseif ($tpmVer -like '2.0*') {
+                    & $add 'OK' 'TPM 2.0: on'
+                } else {
+                    & $add 'INFO' "${tpmLabel}: on (Windows 11 and some games' anti-cheat need TPM 2.0)"
+                }
+            } else {
+                & $add 'INFO' 'No TPM found'
+            }
+        } catch { Write-Log "HEALTH tpm check failed: $($_.Exception.Message)" }
+    }
+
+    # ---- Laptop battery wear ----
+    try {
+        if ($Script:Sys -and $Script:Sys.IsLaptop -and (Get-CimSafe 'Win32_Battery' | Where-Object { $_ })) {
+            $designCap = 0.0
+            foreach ($b in @(Get-CimSafe 'BatteryStaticData' -Namespace 'root/wmi' | Where-Object { $_ })) {
+                if ($b.DesignedCapacity) { $designCap += [double]$b.DesignedCapacity }
+            }
+            $fullCap = 0.0
+            foreach ($b in @(Get-CimSafe 'BatteryFullChargedCapacity' -Namespace 'root/wmi' | Where-Object { $_ })) {
+                if ($b.FullChargedCapacity) { $fullCap += [double]$b.FullChargedCapacity }
+            }
+            if ($designCap -gt 0 -and $fullCap -gt 0) {
+                $batPct = [int][math]::Round(100 * $fullCap / $designCap)
+                if ($batPct -gt 100) { $batPct = 100 }   # new batteries can read a little above their rating
+                if ($batPct -lt 60)     { & $add 'WARN' "Battery holds $batPct% of its original charge - consider replacing it" }
+                elseif ($batPct -le 80) { & $add 'INFO' "Battery holds $batPct% of its original charge (some wear, normal for an older laptop)" }
+                else                    { & $add 'OK'   "Battery health: $batPct% of its original charge" }
+            }
+        }
+    } catch { Write-Log "HEALTH battery check failed: $($_.Exception.Message)" }
+
+    # ---- Page file turned off ----
+    try {
+        $pcs = Get-CimSafe 'Win32_ComputerSystem' | Where-Object { $_ } | Select-Object -First 1
+        if ($pcs -and -not $pcs.AutomaticManagedPagefile -and @(Get-CimSafe 'Win32_PageFileUsage' | Where-Object { $_ }).Count -eq 0) {
+            & $add 'WARN' "No page file - games and apps can crash with 'out of memory' even with free RAM. Set Virtual memory back to 'System managed' (System > Advanced system settings > Performance > Advanced)."
+        }
+    } catch { Write-Log "HEALTH page file check failed: $($_.Exception.Message)" }
+
+    # ---- TRIM on SSDs (report only) ----
+    try {
+        if ($Script:Sys -and $Script:Sys.IsSSD) {
+            $trimLines = @(& fsutil.exe behavior query DisableDeleteNotify 2>$null | ForEach-Object { [string]$_ })
+            # Newer Windows prints one line for NTFS and one for ReFS - only the NTFS one matters for the system drive
+            $trimOff = @($trimLines | Where-Object { $_ -match 'DisableDeleteNotify\s*=\s*1' -and $_ -notmatch 'ReFS' })
+            if ($trimOff.Count) {
+                & $add 'WARN' 'TRIM is turned off for your SSD - it slows the drive down over time. Fix: run  fsutil behavior set DisableDeleteNotify 0  as admin.'
+            }
+        }
+    } catch { Write-Log "HEALTH trim check failed: $($_.Exception.Message)" }
+
+    # ---- Memory Integrity (HVCI) ----
+    try {
+        $dg = Get-CimSafe 'Win32_DeviceGuard' -Namespace 'root/Microsoft/Windows/DeviceGuard' | Where-Object { $_ } | Select-Object -First 1
+        if ($dg -and (@($dg.SecurityServicesRunning) -contains 2)) {
+            & $add 'INFO' 'Memory Integrity (Core isolation) is on - more secure, but can cost a few % FPS in some games.'
+        }
+    } catch { Write-Log "HEALTH memory integrity check failed: $($_.Exception.Message)" }
 
     return $results
 }
@@ -3648,6 +3844,65 @@ function Test-GpuPreference {
 }
 
 # ============================================================
+# SECURITY / GAME-READINESS HEALTH CHECK HELPERS
+#   (the checks themselves live in Get-HealthChecks)
+# ============================================================
+
+# Decodes SecurityCenter2 AntiVirusProduct.productState.
+# Medium confidence: this layout is widely used but not documented by Microsoft.
+#   hex XXYYZZ: YY = 10 or 11 -> real-time protection on; ZZ = 00 -> signatures up to date, 10 -> out of date
+#   397568 (0x061100) = on + current, 393472 (0x060100) = off, 397584 (0x061110) = on but outdated
+function ConvertFrom-AvProductState {
+    param([int]$State)
+    $h = '{0:X6}' -f $State
+    if ($h.Length -gt 6) { $h = $h.Substring($h.Length - 6) }   # negative numbers print as 8 hex digits
+    $rt  = $h.Substring(2, 2)
+    $sig = $h.Substring(4, 2)
+    return @{ RealTimeOn = ($rt -eq '10' -or $rt -eq '11'); UpToDate = ($sig -eq '00') }
+}
+
+function Test-HealthChecks {
+    $fails = 0
+
+    $cases = @(
+        @{ State = 397568; On = $true;  Current = $true;  Label = '397568 / 0x061100 (on, up to date)' },
+        @{ State = 393472; On = $false; Current = $true;  Label = '393472 / 0x060100 (off)' },
+        @{ State = 397584; On = $true;  Current = $false; Label = '397584 / 0x061110 (on, definitions out of date)' }
+    )
+    foreach ($c in $cases) {
+        $ok = $false
+        try {
+            $r = ConvertFrom-AvProductState $c.State
+            $ok = ($r.RealTimeOn -eq $c.On) -and ($r.UpToDate -eq $c.Current)
+        } catch {}
+        Write-TestResult $ok "AV productState $($c.Label) decodes correctly"
+        if (-not $ok) { $fails++ }
+    }
+
+    if ($Script:Sys -is [hashtable]) {
+        $ok = $Script:Sys.HvciRunning -is [bool]
+        Write-TestResult $ok "PC scan reports Memory Integrity as true/false (HvciRunning = $($Script:Sys.HvciRunning))"
+        if (-not $ok) { $fails++ }
+    }
+
+    $results = @()
+    $err = ''
+    try { $results = @(Get-HealthChecks) } catch { $err = $_.Exception.Message }
+    if ($err) {
+        Write-TestResult $false "Health checks threw an error: $err"
+        $fails++
+    } else {
+        Write-TestResult $true "Health checks ran without errors ($($results.Count) result(s))"
+        $valid = @('OK', 'WARN', 'INFO')
+        $bad = @($results | Where-Object { -not $_ -or ($valid -notcontains [string]$_.Status) -or -not ([string]$_.Text).Trim() })
+        Write-TestResult ($bad.Count -eq 0) "Every health result has an OK/WARN/INFO status and a message"
+        if ($bad.Count) { $fails++ }
+    }
+
+    return [int]$fails
+}
+
+# ============================================================
 # SELF-TEST (run by GitHub Actions on a real Windows machine)
 #   -SelfTest              : scan + preview every tweak, change nothing
 #   -SelfTest -RoundTrip   : also APPLY every tweak, UNDO it, and check
@@ -3787,6 +4042,7 @@ function Invoke-SelfTest {
     $failures += [int](Test-SmallFixes)
     $failures += [int](Test-TweakFixes)
     $failures += [int](Test-GpuPreference -RoundTrip:$RoundTrip)
+    $failures += [int](Test-HealthChecks)
 
     Write-Host ""
     if ($failures -eq 0) { Write-Host "SELF-TEST PASSED" -ForegroundColor Green; return 0 }
