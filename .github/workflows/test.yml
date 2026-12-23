@@ -15,7 +15,7 @@ jobs:
     name: Syntax check + PSScriptAnalyzer
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Syntax check (Windows PowerShell 5.1)
         shell: powershell
@@ -62,7 +62,7 @@ jobs:
     needs: lint
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Self-test, preview only (Windows PowerShell 5.1)
         shell: powershell
@@ -84,7 +84,7 @@ jobs:
 
       - name: Upload logs and preview reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: lerxna-logs
           path: C:\ProgramData\LerxnaOptimizer\
