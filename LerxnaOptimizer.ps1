@@ -1651,6 +1651,10 @@ function Get-HealthChecks {
     try { foreach ($r in @(Get-DisplayHealthChecks)) { if ($r) { $results.Add($r) } } }
     catch { Write-Log "HEALTH display check failed: $($_.Exception.Message)" }
 
+    # ---- Processor slowed down by heat or power limits (report only) ----
+    try { foreach ($r in @(Get-ThrottleHealthChecks)) { if ($r) { $results.Add($r) } } }
+    catch { Write-Log "HEALTH throttle check failed: $($_.Exception.Message)" }
+
     # ---- Crashes and freezes in the last 30 days (details: PC check-up > Crash report) ----
     try { foreach ($c in @(Get-CrashHealthChecks)) { if ($c) { $results.Add($c) } } }
     catch { Write-Log "HEALTH crash check failed: $($_.Exception.Message)" }
@@ -8690,6 +8694,7 @@ function Show-SlowNow {
         $lines = New-Object System.Collections.Generic.List[string]
         foreach ($r in @($state.Reasons)) { if ($r) { $lines.Add([string]$r) } }
         if ($total -ge 85) { $lines.Add(("Your processor is almost fully busy ({0:N0}%) - the programs at the top of the list are why." -f $total)) }
+        try { foreach ($x in @(Get-SlowNowExtraLines -Activity $act -CpuPct $total)) { if ($x) { $lines.Add([string]$x) } } } catch { Write-Log "SlowNow: extra checks failed: $($_.Exception.Message)" }
         $seen = @{}
         foreach ($g in @($topCpu + $topIo)) {
             if (-not $g.Explain) { continue }
@@ -9483,6 +9488,437 @@ function Test-NetworkCheck {
 }
 
 # ============================================================
+# CPU SLOWED DOWN + OVERLAYS (read-only)
+# ============================================================
+# "CPU slowed down by heat or power limits": while the processor is busy,
+# Windows' Processor Information counters say how fast it really runs
+# (% Processor Performance, 100 = its rated speed, more with turbo).
+# Busy but well below 100 = heat or a power limit. Kernel-Processor-Power
+# event 37 = "speed limited by system firmware".
+# "Overlays and recorders running": Discord / Steam / NVIDIA / RTSS / OBS /
+# Game Bar / Medal / Overwolf. Advice only - nothing is ever closed.
+$Script:ThrottleEventDays = 7
+$Script:ThrottleEventCap  = 200    # most event 37 records read in one query
+$Script:ThrottleIsVM      = $null  # cached Test-ThrottleVirtualMachine answer
+
+# Process names (without .exe) of in-game overlays and recorders
+$Script:OverlayApps = @(
+    @{ Names = @('DiscordHookHelper', 'DiscordHookHelper64');            Label = 'Discord overlay' },
+    @{ Names = @('gameoverlayui', 'gameoverlayui64');                    Label = 'Steam overlay' },
+    @{ Names = @('nvsphelper64', 'nvsphelper', 'NVIDIA Share', 'NVIDIA Overlay'); Label = 'NVIDIA overlay / Instant Replay' },
+    @{ Names = @('RTSS');                                                Label = 'RivaTuner (MSI Afterburner overlay)' },
+    @{ Names = @('obs64', 'obs32');                                      Label = 'OBS' },
+    @{ Names = @('XboxGameBarWidgets', 'GameBar', 'GameBarFTServer');    Label = 'Xbox Game Bar' },
+    @{ Names = @('Medal');                                               Label = 'Medal' },
+    @{ Names = @('Overwolf');                                            Label = 'Overwolf' }
+)
+
+# Samples the processor counters $Count times, $IntervalMs apart.
+# Returns @{ Performance; Utility; Time; Samples } (averages) or $null when
+# the counter class is missing or never answered. Performance can be above
+# 100 (turbo). The first read of a formatted counter can be all zeros, so
+# samples with Performance 0 are left out.
+function Get-CpuThrottleSample {
+    param([int]$Count = 3, [int]$IntervalMs = 1000)
+    if ($Count -lt 1) { $Count = 1 }
+    $perf = New-Object System.Collections.Generic.List[double]
+    $util = New-Object System.Collections.Generic.List[double]
+    $time = New-Object System.Collections.Generic.List[double]
+    for ($i = 0; $i -lt $Count; $i++) {
+        if ($i -gt 0) { Start-Sleep -Milliseconds $IntervalMs }
+        $row = $null
+        try {
+            $row = Get-CimSafe 'Win32_PerfFormattedData_Counters_ProcessorInformation' "Name='_Total'" |
+                Where-Object { $_ } | Select-Object -First 1
+        } catch { $row = $null }
+        if (-not $row) {
+            if ($i -eq 0) { break }   # class missing: don't wait for nothing
+            continue
+        }
+        $p = ConvertTo-SlowNowNumber $row.PercentProcessorPerformance
+        if ($p -le 0) { continue }
+        $perf.Add($p)
+        $util.Add((ConvertTo-SlowNowNumber $row.PercentProcessorUtility))
+        if ($null -ne $row.PercentProcessorTime) { $time.Add((ConvertTo-SlowNowNumber $row.PercentProcessorTime)) }
+    }
+    if ($perf.Count -eq 0) { return $null }
+    $avg = {
+        param($List)
+        if ($List.Count -eq 0) { return $null }
+        $sum = [double]0
+        foreach ($v in $List) { $sum += [double]$v }
+        return [math]::Round($sum / $List.Count, 1)
+    }
+    return [pscustomobject]@{
+        Performance = (& $avg $perf)
+        Utility     = (& $avg $util)
+        Time        = (& $avg $time)
+        Samples     = $perf.Count
+    }
+}
+
+# Pure: one sample -> WARN (busy but slowed down), OK (busy at full speed) or
+# $null (idle, on battery, Power saver, or no sample - nothing to say).
+# Busy = % Processor Time > 60. % Processor Utility is used when Time is
+# missing; it already includes the speed (Time x Performance / 100), so a
+# badly slowed processor can show a low Utility even when fully busy.
+function Get-CpuThrottleAdvice {
+    param($Sample, [bool]$OnBattery = $false, [bool]$PowerSaver = $false)
+    if ($null -eq $Sample) { return $null }
+    if ($OnBattery -or $PowerSaver) { return $null }   # reported already by the slow-PC check
+    $perf = ConvertTo-SlowNowNumber $Sample.Performance
+    if ($perf -le 0) { return $null }
+    if ($null -ne $Sample.Time) { $busy = ConvertTo-SlowNowNumber $Sample.Time }
+    else { $busy = ConvertTo-SlowNowNumber $Sample.Utility }
+    if ($busy -le 60) { return $null }
+    $n = [int][math]::Round($perf, 0)
+    if ($perf -lt 70) {
+        return [pscustomobject]@{ Status = 'WARN'; Text = "Your processor ran at $n% of its full speed while busy - likely heat or a power limit. Clean the fans/vents, check the laptop's power mode, or the BIOS power limits." }
+    }
+    return [pscustomobject]@{ Status = 'OK'; Text = "Processor ran at $n% of its rated speed while busy - not slowed down by heat or power limits" }
+}
+
+# On how many DIFFERENT days (today and the $Days - 1 days before) was
+# Kernel-Processor-Power event 37 ("speed limited by system firmware")
+# logged? Windows writes it once per logical processor and repeats it about
+# hourly while the limit lasts, so raw counts mean little; days do.
+# 0 when none, $null if the log couldn't be read. Reads at most
+# $Script:ThrottleEventCap records (Get-WinEvent formats each one); when the
+# cap is hit, each older day is checked with a 1-record query instead.
+function Get-CpuFirmwareLimitCount {
+    param([int]$Days = $Script:ThrottleEventDays)
+    if ($Days -lt 1) { $Days = 1 }
+    $first = (Get-Date).Date.AddDays(-($Days - 1))
+    $base = @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Processor-Power'; Id = 37 }
+    $seen = @{}
+    try {
+        $filter = $base.Clone(); $filter.StartTime = $first
+        $ev = @(Get-WinEvent -FilterHashtable $filter -MaxEvents $Script:ThrottleEventCap -ErrorAction Stop)
+        $oldest = $null
+        foreach ($e in $ev) {
+            if (-not $e -or -not ($e.TimeCreated -is [datetime])) { continue }
+            $d = $e.TimeCreated.Date
+            $seen[$d.ToString('yyyy-MM-dd')] = $true
+            if ($null -eq $oldest -or $d -lt $oldest) { $oldest = $d }
+        }
+        if ($ev.Count -ge $Script:ThrottleEventCap -and $null -ne $oldest) {
+            # Cap hit: the days before the oldest record read are still unknown
+            $day = $oldest.AddDays(-1)
+            while ($day -ge $first) {
+                try {
+                    $f = $base.Clone(); $f.StartTime = $day; $f.EndTime = $day.AddDays(1)
+                    $one = @(Get-WinEvent -FilterHashtable $f -MaxEvents 1 -ErrorAction Stop)
+                    if ($one.Count -gt 0) { $seen[$day.ToString('yyyy-MM-dd')] = $true }
+                } catch {
+                    if (-not ([string]$_.FullyQualifiedErrorId -match 'NoMatchingEventsFound')) { throw }
+                }
+                $day = $day.AddDays(-1)
+            }
+        }
+        return [int]$seen.Count
+    } catch {
+        if ([string]$_.FullyQualifiedErrorId -match 'NoMatchingEventsFound') { return [int]$seen.Count }
+        Write-Log "THROTTLE event 37 query failed: $($_.Exception.Message)"
+        return $null
+    }
+}
+
+# Pure: number of days with event 37 -> INFO from 2 days up, else $null
+# (one entry, often at startup, is normal; unknown says nothing)
+function Get-CpuFirmwareLimitAdvice {
+    param($Count)
+    if ($null -eq $Count) { return $null }
+    $n = 0
+    try { $n = [int]$Count } catch { return $null }
+    if ($n -lt 2) { return $null }
+    return [pscustomobject]@{ Status = 'INFO'; Text = "Windows noted the processor being slowed by the PC's firmware on $n of the last $($Script:ThrottleEventDays) days - this can mean heat or a power limit (clean the fans/vents, check the power mode). A single entry at startup is normal." }
+}
+
+# Is this Windows running in a virtual machine? There the processor counters
+# show the host's scheduling, not heat or power limits. Uses $Script:Sys.IsVM
+# when a scan set it, else Win32_ComputerSystem (cached). $false if unknown.
+function Test-ThrottleVirtualMachine {
+    if ($Script:Sys -is [hashtable] -and $Script:Sys.ContainsKey('IsVM')) { return [bool]$Script:Sys.IsVM }
+    if ($null -ne $Script:ThrottleIsVM) { return [bool]$Script:ThrottleIsVM }
+    $vm = $false
+    try {
+        $cs = Get-CimSafe 'Win32_ComputerSystem' | Where-Object { $_ } | Select-Object -First 1
+        if ($cs) {
+            $id = "$([string]$cs.Manufacturer) | $([string]$cs.Model)"
+            $vm = [bool]($id -match 'Virtual Machine|VMware|VirtualBox|innotek|QEMU|KVM|Xen|Parallels|Bochs|Amazon EC2|Google Compute')
+        }
+    } catch { $vm = $false }
+    $Script:ThrottleIsVM = $vm
+    return [bool]$vm
+}
+
+# On battery / Power saver right now? (both slow the processor on purpose)
+function Get-ThrottlePowerState {
+    $bat = $false; $saver = $false
+    try { $bat = [bool](Test-OnBattery) } catch {}
+    try {
+        $scheme = Get-ActivePowerScheme
+        if ($scheme -and [string]$scheme.Guid -eq $Script:SlowNowPowerSaver) { $saver = $true }
+    } catch {}
+    return @{ OnBattery = $bat; PowerSaver = $saver }
+}
+
+# Health check items ([pscustomobject]@{ Status; Text }) for the PC report.
+# The CPU is usually idle there, so only a WARN when the samples happen to be
+# busy, plus the event 37 INFO. Nothing at all when there's nothing to say.
+# -Sample / -OnBattery / -PowerSaver / -FirmwareEvents replace the real reads (self-test).
+function Get-ThrottleHealthChecks {
+    param($Sample, $OnBattery, $PowerSaver, $FirmwareEvents)
+    $items = New-Object System.Collections.Generic.List[object]
+    try {
+        $bat = $false; $saver = $false
+        if (-not ($PSBoundParameters.ContainsKey('OnBattery') -and $PSBoundParameters.ContainsKey('PowerSaver'))) {
+            $pw = Get-ThrottlePowerState
+            $bat = [bool]$pw.OnBattery; $saver = [bool]$pw.PowerSaver
+        }
+        if ($PSBoundParameters.ContainsKey('OnBattery'))  { $bat = [bool]$OnBattery }
+        if ($PSBoundParameters.ContainsKey('PowerSaver')) { $saver = [bool]$PowerSaver }
+        if (-not $bat -and -not $saver) {
+            if ($PSBoundParameters.ContainsKey('Sample')) { $s = $Sample }
+            elseif (Test-ThrottleVirtualMachine) { $s = $null }   # VM: counters say nothing about heat
+            else { $s = Get-CpuThrottleSample }
+            $a = Get-CpuThrottleAdvice -Sample $s -OnBattery $bat -PowerSaver $saver
+            if ($a -and [string]$a.Status -eq 'WARN') { $items.Add($a) | Out-Null }
+        }
+        if ($PSBoundParameters.ContainsKey('FirmwareEvents')) { $ev = $FirmwareEvents } else { $ev = Get-CpuFirmwareLimitCount }
+        $info = Get-CpuFirmwareLimitAdvice -Count $ev
+        if ($info) { $items.Add($info) | Out-Null }
+    } catch {
+        Write-Log "THROTTLE health check failed: $($_.Exception.Message)"
+    }
+    return $items.ToArray()
+}
+
+# Pure: process names (with or without .exe, any case) -> labels of the
+# overlays / recorders among them, each once, in $Script:OverlayApps order.
+function Get-OverlayApps {
+    param([string[]]$Names)
+    $have = @{}
+    foreach ($n in @($Names)) {
+        if (-not $n) { continue }
+        $k = (([string]$n).Trim() -replace '\.exe$', '').ToLower()
+        if ($k) { $have[$k] = $true }
+    }
+    $found = New-Object System.Collections.Generic.List[string]
+    foreach ($app in $Script:OverlayApps) {
+        foreach ($p in @($app.Names)) {
+            if ($have.ContainsKey(([string]$p).ToLower())) { $found.Add([string]$app.Label); break }
+        }
+    }
+    return $found.ToArray()
+}
+
+# Pure: overlay labels -> one advice line, or '' when fewer than 2 run
+function Get-OverlayAdviceLine {
+    param([string[]]$Labels)
+    $list = @(@($Labels) | Where-Object { $_ })
+    if ($list.Count -lt 2) { return '' }
+    return "$($list.Count) overlays/recorders running: $($list -join ', ') - turn off the ones you don't use (each can cause stutter in games)."
+}
+
+# Extra "What this means" lines for Show-SlowNow: processor slowed down by
+# heat / power limits (only sampled when the processor is busy) and overlays.
+function Get-SlowNowExtraLines {
+    param($Activity, [double]$CpuPct = 100)
+    $out = New-Object System.Collections.Generic.List[string]
+    try {
+        # A WARN needs more than 60% busy, so don't sample below 55%; skip VMs
+        if ($CpuPct -ge 55 -and -not (Test-ThrottleVirtualMachine)) {
+            $pw = Get-ThrottlePowerState
+            if (-not $pw.OnBattery -and -not $pw.PowerSaver) {
+                $a = Get-CpuThrottleAdvice -Sample (Get-CpuThrottleSample) -OnBattery $false -PowerSaver $false
+                if ($a -and [string]$a.Status -eq 'WARN') { $out.Add([string]$a.Text) }
+            }
+        }
+    } catch { Write-Log "SlowNow: throttle check failed: $($_.Exception.Message)" }
+    try {
+        $names = @(@($Activity) | Where-Object { $_ } | ForEach-Object { [string]$_.Name })
+        if ($names.Count -eq 0) { $names = @(Get-Process -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.ProcessName }) }
+        $line = Get-OverlayAdviceLine -Labels @(Get-OverlayApps -Names $names)
+        if ($line) { $out.Add($line) }
+    } catch { Write-Log "SlowNow: overlay check failed: $($_.Exception.Message)" }
+    return $out.ToArray()
+}
+
+# Self-test (read-only). Returns the number of failures.
+function Test-ThrottleCheck {
+    $fails = 0
+    $isGood = {
+        param($x)
+        return [bool]($null -ne $x -and -not ($x -is [array]) -and @('OK', 'INFO', 'WARN') -contains [string]$x.Status -and [string]$x.Text)
+    }
+    $mk = {
+        param($Perf, $Util, $Time)
+        [pscustomobject]@{ Performance = $Perf; Utility = $Util; Time = $Time; Samples = 3 }
+    }
+
+    # Advice rules on made-up samples
+    $cases = @(
+        @{ Name = 'busy + slowed down -> WARN';                Sample = (& $mk 45 43 95);   Bat = $false; Saver = $false; Want = 'WARN' },
+        @{ Name = 'busy + slowed down, no Time (Utility) -> WARN'; Sample = (& $mk 65 62 $null); Bat = $false; Saver = $false; Want = 'WARN' },
+        @{ Name = 'busy + full speed -> OK';                   Sample = (& $mk 105 95 90);  Bat = $false; Saver = $false; Want = 'OK' },
+        @{ Name = 'busy + turbo above 100% -> OK';             Sample = (& $mk 135 120 88); Bat = $false; Saver = $false; Want = 'OK' },
+        @{ Name = 'idle + slow -> nothing';                    Sample = (& $mk 40 4 10);    Bat = $false; Saver = $false; Want = '' },
+        @{ Name = 'exactly 60% busy -> nothing';               Sample = (& $mk 40 24 60);   Bat = $false; Saver = $false; Want = '' },
+        @{ Name = 'busy + slow on battery -> nothing';         Sample = (& $mk 45 43 95);   Bat = $true;  Saver = $false; Want = '' },
+        @{ Name = 'busy + slow on Power saver -> nothing';     Sample = (& $mk 45 43 95);   Bat = $false; Saver = $true;  Want = '' },
+        @{ Name = 'missing counter class -> nothing';          Sample = $null;              Bat = $false; Saver = $false; Want = '' }
+    )
+    foreach ($c in $cases) {
+        $got = ''
+        try {
+            $r = Get-CpuThrottleAdvice -Sample $c.Sample -OnBattery $c.Bat -PowerSaver $c.Saver
+            if ($r) { $got = [string]$r.Status }
+        } catch { $got = "threw: $($_.Exception.Message)" }
+        $ok = ($got -eq $c.Want)
+        Write-TestResult $ok "Throttle check: $($c.Name) (got '$got')"
+        if (-not $ok) { $fails++ }
+    }
+    $ok = $false
+    try {
+        $r = Get-CpuThrottleAdvice -Sample (& $mk 45 43 95)
+        $ok = [bool]($r -and [string]$r.Text -match 'ran at 45% of its full speed' -and [string]$r.Text -match 'BIOS')
+    } catch {}
+    Write-TestResult $ok 'Throttle check: warning names the speed (45%) and the fixes'
+    if (-not $ok) { $fails++ }
+
+    # Event 37 advice (Count = days with the event)
+    $evCases = @(
+        @{ Name = 'unknown -> nothing'; Days = $null; Want = '' },
+        @{ Name = '0 days -> nothing';  Days = 0;     Want = '' },
+        @{ Name = '1 day -> nothing';   Days = 1;     Want = '' },
+        @{ Name = '2 days -> INFO';     Days = 2;     Want = 'INFO' },
+        @{ Name = '7 days -> INFO';     Days = 7;     Want = 'INFO' }
+    )
+    foreach ($c in $evCases) {
+        $got = ''; $ok = $false
+        try {
+            $r = Get-CpuFirmwareLimitAdvice -Count $c.Days
+            if ($r) { $got = [string]$r.Status }
+            if ($c.Want) {
+                $ok = ($got -eq $c.Want -and (& $isGood $r) -and
+                       [string]$r.Text -match ("on $($c.Days) of the last $($Script:ThrottleEventDays) days") -and
+                       [string]$r.Text -match 'single entry at startup is normal')
+            } else { $ok = ($null -eq $r) }
+        } catch { $got = "threw: $($_.Exception.Message)" }
+        Write-TestResult $ok "Throttle check: firmware limit days: $($c.Name) (got '$got')"
+        if (-not $ok) { $fails++ }
+    }
+
+    # Overlay matching
+    $ovCases = @(
+        @{ Name = 'Discord + Steam (.exe, any case)'; In = @('Discord', 'DiscordHookHelper.exe', 'GAMEOVERLAYUI', 'notepad'); Want = 'Discord overlay|Steam overlay' },
+        @{ Name = 'obs64 + OBS32.EXE counted once';   In = @('obs64', 'OBS32.EXE', 'rtss.exe');                             Want = 'RivaTuner (MSI Afterburner overlay)|OBS' },
+        @{ Name = 'Game Bar, Medal, Overwolf, NVIDIA'; In = @('GameBarFTServer', 'XboxGameBarWidgets', 'medal', 'Overwolf.exe', 'NVIDIA Share'); Want = 'NVIDIA overlay / Instant Replay|Xbox Game Bar|Medal|Overwolf' },
+        @{ Name = 'look-alike names do not match';     In = @('obs64extra', 'Discord', 'steam', 'nvcontainer');           Want = '' },
+        @{ Name = 'no names';                          In = @();                                                         Want = '' }
+    )
+    foreach ($c in $ovCases) {
+        $got = ''
+        try { $got = (@(Get-OverlayApps -Names $c.In)) -join '|' } catch { $got = "threw: $($_.Exception.Message)" }
+        $ok = ($got -eq $c.Want)
+        Write-TestResult $ok "Throttle check: overlays: $($c.Name) (got '$got')"
+        if (-not $ok) { $fails++ }
+    }
+    $ok = $false
+    try {
+        $two = Get-OverlayAdviceLine -Labels @('Discord overlay', 'Steam overlay')
+        $one = Get-OverlayAdviceLine -Labels @('OBS')
+        $ok = ([string]$two -match '^2 overlays/recorders running: Discord overlay, Steam overlay - turn off the ones you') -and ([string]$one -eq '')
+    } catch {}
+    Write-TestResult $ok 'Throttle check: overlay advice only from 2 overlays up'
+    if (-not $ok) { $fails++ }
+
+    # Health items on made-up data: one proper object each, never an array
+    $hcCases = @(
+        @{ Name = 'busy+slow, events on 2 days -> WARN + INFO'; Sample = (& $mk 45 43 95);  Bat = $false; Ev = 2;     Want = 'WARN|INFO' },
+        @{ Name = 'busy+slow on battery -> INFO only';     Sample = (& $mk 45 43 95);  Bat = $true;  Ev = 2;     Want = 'INFO' },
+        @{ Name = 'busy at full speed, no events -> none';  Sample = (& $mk 100 95 95); Bat = $false; Ev = 0;     Want = '' },
+        @{ Name = 'busy+slow, event on 1 day -> WARN only'; Sample = (& $mk 45 43 95);  Bat = $false; Ev = 1;     Want = 'WARN' },
+        @{ Name = 'no counters, log unreadable -> none';    Sample = $null;             Bat = $false; Ev = $null; Want = '' }
+    )
+    foreach ($c in $hcCases) {
+        $got = ''; $ok = $false
+        try {
+            $items = @(Get-ThrottleHealthChecks -Sample $c.Sample -OnBattery $c.Bat -PowerSaver $false -FirmwareEvents $c.Ev)
+            $got = (@($items | ForEach-Object { [string]$_.Status })) -join '|'
+            $bad = @($items | Where-Object { -not (& $isGood $_) })
+            $ok = ($got -eq $c.Want -and $bad.Count -eq 0)
+        } catch { $got = "threw: $($_.Exception.Message)" }
+        Write-TestResult $ok "Throttle check: health items: $($c.Name) (got '$got')"
+        if (-not $ok) { $fails++ }
+    }
+
+    # Live reads: must not throw; only check the shape
+    $ok = $false; $desc = ''
+    try {
+        $s = Get-CpuThrottleSample -Count 2 -IntervalMs 500
+        if ($null -eq $s) { $ok = $true; $desc = 'counters not available' }
+        else {
+            $ok = ($s.Performance -is [double] -and $s.Performance -gt 0 -and
+                   $s.Utility -is [double] -and $s.Utility -ge 0 -and
+                   ($null -eq $s.Time -or ($s.Time -is [double] -and $s.Time -ge 0)) -and [int]$s.Samples -ge 1)
+            $desc = "performance $($s.Performance)%, utility $($s.Utility)%, busy $($s.Time)%, $($s.Samples) sample(s)"
+        }
+    } catch { $desc = "threw: $($_.Exception.Message)" }
+    Write-TestResult $ok "Throttle check: live processor sample ($desc)"
+    if (-not $ok) { $fails++ }
+
+    $ok = $false; $desc = ''
+    try {
+        $n = Get-CpuFirmwareLimitCount
+        $ok = ($null -eq $n -or ($n -is [int] -and $n -ge 0 -and $n -le $Script:ThrottleEventDays))
+        $desc = "$n day(s)"
+        if ($null -eq $n) { $desc = 'log not readable' }
+    } catch { $desc = "threw: $($_.Exception.Message)" }
+    Write-TestResult $ok "Throttle check: live firmware limit event count ($desc)"
+    if (-not $ok) { $fails++ }
+
+    $ok = $false; $desc = ''
+    try {
+        $items = @(Get-ThrottleHealthChecks)
+        $bad = @($items | Where-Object { -not (& $isGood $_) })
+        $ok = ($bad.Count -eq 0 -and $items.Count -le 2)
+        $desc = "$($items.Count) item(s)"
+    } catch { $desc = "threw: $($_.Exception.Message)" }
+    Write-TestResult $ok "Throttle check: live health items are well-formed ($desc)"
+    if (-not $ok) { $fails++ }
+
+    # Virtual machine: no processor sample is taken, so no WARN (forced answer)
+    $ok = $false; $desc = ''
+    $savedVM = $Script:ThrottleIsVM
+    try {
+        $Script:ThrottleIsVM = $true
+        if ($Script:Sys -is [hashtable] -and $Script:Sys.ContainsKey('IsVM')) { $ok = $true; $desc = 'skipped, scan sets IsVM' }
+        else {
+            $items = @(Get-ThrottleHealthChecks -OnBattery $false -PowerSaver $false -FirmwareEvents 0)
+            $ok = ($items.Count -eq 0)
+            $desc = "$($items.Count) item(s)"
+        }
+    } catch { $desc = "threw: $($_.Exception.Message)" }
+    finally { $Script:ThrottleIsVM = $savedVM }
+    Write-TestResult $ok "Throttle check: virtual machine -> no processor sample ($desc)"
+    if (-not $ok) { $fails++ }
+
+    $ok = $false; $desc = ''
+    try {
+        $lines = @(Get-SlowNowExtraLines -Activity @() -CpuPct 0)
+        $bad = @($lines | Where-Object { -not ($_ -is [string]) -or -not $_ })
+        $ok = ($bad.Count -eq 0)
+        $desc = "$($lines.Count) line(s)"
+    } catch { $desc = "threw: $($_.Exception.Message)" }
+    Write-TestResult $ok "Throttle check: slow-PC extra lines are text ($desc)"
+    if (-not $ok) { $fails++ }
+
+    return [int]$fails
+}
+
+# ============================================================
 # SELF-TEST (run by GitHub Actions on a real Windows machine)
 #   -SelfTest              : scan + preview every tweak, change nothing
 #   -SelfTest -RoundTrip   : also APPLY every tweak, UNDO it, and check
@@ -9669,6 +10105,7 @@ function Invoke-SelfTest {
     $failures += [int](Test-RuntimeCheck)
     $failures += [int](Test-SlowNow)
     $failures += [int](Test-NetworkCheck)
+    $failures += [int](Test-ThrottleCheck)
 
     Write-Host ""
     if ($failures -eq 0) { Write-Host "SELF-TEST PASSED" -ForegroundColor Green; return 0 }
