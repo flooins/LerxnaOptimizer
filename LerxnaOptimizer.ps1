@@ -641,6 +641,7 @@ function Disable-TaskSafe {
 
 # ---------------- power ----------------
 function Get-ActivePowerScheme {
+    $ErrorActionPreference = 'Continue'
     $out = (powercfg /getactivescheme 2>$null) -join ' '
     if ($out -match "($Script:GuidPattern)\s*\(([^)]*)\)") { return @{ Guid = $Matches[1]; Name = $Matches[2] } }
     if ($out -match "($Script:GuidPattern)") { return @{ Guid = $Matches[1]; Name = $Matches[1] } }
@@ -654,6 +655,7 @@ $Script:BalancedScheme = '381b4222-f694-41f0-9685-ff5bb260df2e'
 function Test-PowerSchemeListed {
     param([string]$Guid)
     if (-not $Guid) { return $false }
+    $ErrorActionPreference = 'Continue'
     $list = (powercfg /list 2>$null) -join "`n"
     return [bool]($list -match [regex]::Escape($Guid))
 }
@@ -665,6 +667,7 @@ function Test-PowerSchemeListed {
 #    stops older English installs from getting a second copy.
 function Resolve-PowerSchemeTarget {
     param([string]$Guid, [string]$Label, [string]$OwnGuid)
+    $ErrorActionPreference = 'Continue'
     $lines = @(powercfg /list 2>$null)
     $text = $lines -join "`n"
     if ($text -match [regex]::Escape($Guid)) { return $Guid }
@@ -735,11 +738,19 @@ function Set-PowerScheme {
 }
 
 # Reads the "plugged in" value of a power setting, in seconds
+# Never throws: a missing or hidden setting (powercfg writes an error and exits non-zero) gives $null.
+# Local 'Continue': under 'Stop' (e.g. a CI host), Windows PowerShell 5.1 turns powercfg
+# stderr into a terminating error even with 2>$null.
 function Get-PowerValueAC {
     param([string]$Scheme, [string]$Sub, [string]$Setting)
+    $ErrorActionPreference = 'Continue'
     $hex = @()
-    foreach ($l in @(powercfg /query $Scheme $Sub $Setting 2>$null)) {
-        if ($l -match '0x([0-9a-fA-F]+)\s*$') { $hex += $Matches[1] }
+    $out = @()
+    try { $out = @(powercfg /query $Scheme $Sub $Setting 2>$null) } catch { return $null }
+    if ($LASTEXITCODE -ne 0) { return $null }
+    foreach ($l in $out) {
+        if ($l -is [System.Management.Automation.ErrorRecord]) { continue }
+        if ([string]$l -match '0x([0-9a-fA-F]+)\s*$') { $hex += $Matches[1] }
     }
     # Last two values are "Current AC" and "Current DC"
     if ($hex.Count -ge 2) { return [Convert]::ToInt64($hex[-2], 16) }
@@ -1334,7 +1345,7 @@ function Get-SystemProfile {
 # Each result: Status = OK / WARN / INFO, Text = what to tell the user
 # ============================================================
 function Get-HealthChecks {
-    $results = New-Object System.Collections.Generic.List[object]
+    $results = [System.Collections.Generic.List[object]]::new()
     $add = { param($Status, $Text) $results.Add([pscustomobject]@{ Status = $Status; Text = $Text }) }
 
     # Read the repair state once. Problems it reports (UAC off, Defender turned off
@@ -1900,7 +1911,7 @@ $Script:XboxApps = @(
 )
 
 function Get-BloatServiceTargets {
-    $targets = New-Object System.Collections.Generic.List[object]
+    $targets = [System.Collections.Generic.List[object]]::new()
     # Game Pass / Xbox app installed: keep Gaming Services and the Xbox tasks (game installs, cloud saves).
     # Checks Microsoft.GamingApp only: the wider Xbox app check also matches XboxIdentityProvider, which most PCs have.
     $gamePass = $false
@@ -2805,7 +2816,7 @@ function Get-ProcessMap {
         try { $path = $p.Path } catch {}
         if ($path) {
             $key = $path.ToLower()
-            if (-not $map.ContainsKey($key)) { $map[$key] = New-Object System.Collections.Generic.List[object] }
+            if (-not $map.ContainsKey($key)) { $map[$key] = [System.Collections.Generic.List[object]]::new() }
             $map[$key].Add($p)
         }
     }
@@ -2870,7 +2881,7 @@ function New-StartupItem {
 
 function Get-StartupItems {
     $procMap = Get-ProcessMap
-    $items = New-Object System.Collections.Generic.List[object]
+    $items = [System.Collections.Generic.List[object]]::new()
 
     # 1) Registry "Run" keys
     try {
@@ -4366,7 +4377,7 @@ function Format-PerfDate {
 # changed meaningfully: @{ Text = '...'; Better = $true/$false }. Equal values are left out.
 function Get-PerfComparison {
     param($Before, $After)
-    $out = New-Object System.Collections.Generic.List[object]
+    $out = [System.Collections.Generic.List[object]]::new()
     if (-not $Before -or -not $After) { return @() }
     $metrics = @(
         @{ Prop = 'DesktopSec';      Label = 'Time to desktop';         Fmt = '{0:0.#} s';  Min = 2;   Lower = $true }
@@ -4620,7 +4631,7 @@ function Get-CrashReport {
     $since = (Get-Date).AddDays(-$Script:CrashDays)
 
     # ---- Blue screens ----
-    $bsod = New-Object System.Collections.Generic.List[object]
+    $bsod = [System.Collections.Generic.List[object]]::new()
     foreach ($e in @(Get-CrashEvents @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WER-SystemErrorReporting'; Id = 1001; StartTime = $since })) {
         $code = ''
         try {
@@ -4727,7 +4738,7 @@ function Get-CrashReport {
 
 # Short lines for the PC report's health checks (nothing when all is clear)
 function Get-CrashHealthChecks {
-    $results = New-Object System.Collections.Generic.List[object]
+    $results = [System.Collections.Generic.List[object]]::new()
     try {
         $r = Get-CrashReport -SkipStability
         $where = 'see PC check-up > Crash and freeze report'
@@ -4752,7 +4763,7 @@ function Show-CrashReport {
     Write-Host "   Reading the Windows event logs (nothing is changed)..." -ForegroundColor Gray
     $r = Get-CrashReport
 
-    $lines = New-Object System.Collections.Generic.List[object]
+    $lines = [System.Collections.Generic.List[object]]::new()
     $add = { param($Status, $Text) $lines.Add([pscustomobject]@{ Status = $Status; Text = $Text }) }
     $days = $r.Days
 
@@ -5063,7 +5074,7 @@ function Get-TweakDrift {
     }
 
     $ignore = @($Script:DriftIgnoreTitles)
-    $result = New-Object System.Collections.Generic.List[object]
+    $result = [System.Collections.Generic.List[object]]::new()
     for ($i = 0; $i -lt $journal.Count; $i++) {
         $r = $journal[$i]
         if ($ignore -contains [string]$r.Title) { continue }
@@ -5129,7 +5140,7 @@ function Invoke-DriftCheck {
     if (-not $Script:Sys) { $Script:Sys = Get-SystemProfile }
     Initialize-Tweaks | Out-Null
     # $safe: can be re-applied from here. $manual: removes apps / repair / needs care - never re-run from here.
-    $safe   = New-Object System.Collections.Generic.List[object]
+    $safe   = [System.Collections.Generic.List[object]]::new()
     $manual = New-Object System.Collections.Generic.List[string]
     $cant   = New-Object System.Collections.Generic.List[string]
     foreach ($d in $drift) {
@@ -5151,7 +5162,7 @@ function Invoke-DriftCheck {
 
     $note = "Only puts back what the tweaks set. Undo still takes your PC back to how it was before."
     if ($Script:Preview) { $note += "`nPreview mode: this only shows what would change." }
-    $selected = New-Object System.Collections.Generic.List[object]
+    $selected = [System.Collections.Generic.List[object]]::new()
     if ($safe.Count -eq 1) {
         $one = $safe[0]
         $tag = 'REC'
@@ -5534,7 +5545,7 @@ function Get-WingetVersion {
 # line above the dashes, so it works with translated headers too.
 function ConvertFrom-WingetTable {
     param([string[]]$Lines)
-    $rows = New-Object System.Collections.Generic.List[object]
+    $rows = [System.Collections.Generic.List[object]]::new()
     if (-not $Lines) { return $rows.ToArray() }
 
     # Progress spinners are redrawn with carriage returns / backspaces: keep only what was written last
@@ -5914,12 +5925,12 @@ function New-SpaceItem {
 # returned, with Bytes 0, Capped $true and NotMeasured $true.
 function Get-SpaceReport {
     param([int]$Seconds = 20)
-    $items = New-Object System.Collections.Generic.List[object]
+    $items = [System.Collections.Generic.List[object]]::new()
 
     $oneDriveRoots = @($env:OneDrive, $env:OneDriveConsumer, $env:OneDriveCommercial |
         Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') + '\' } | Select-Object -Unique)
 
-    $folders = New-Object System.Collections.Generic.List[object]
+    $folders = [System.Collections.Generic.List[object]]::new()
     $folders.Add(@{ Name = 'Windows.old (previous Windows)'; Path = $Script:WindowsOldPath; User = $false
                     Advice = "Your previous Windows - safe to remove once you're happy with this version (Windows also deletes it by itself after about 10 days)." })
     $userDirs = @(
@@ -5937,7 +5948,7 @@ function Get-SpaceReport {
 
     # Only folders that exist share the time budget
     $seen = @{}
-    $toMeasure = New-Object System.Collections.Generic.List[object]
+    $toMeasure = [System.Collections.Generic.List[object]]::new()
     foreach ($f in $folders) {
         $path = [string]$f.Path
         if (-not $path) { continue }
@@ -6329,7 +6340,7 @@ function Get-RepairOtherAV {
 
 # The applicable services (hashtables from RepairServiceList) that are Disabled right now
 function Get-RepairServiceTargets {
-    $list = New-Object System.Collections.Generic.List[object]
+    $list = [System.Collections.Generic.List[object]]::new()
     foreach ($svc in $Script:RepairServiceList) {
         $ss = Get-ServiceState $svc.N
         if (-not $ss -or $ss.Start -ne 4) { continue }
@@ -6465,7 +6476,7 @@ function Invoke-RepairServices {
 # Defender policy only turns off part of it (or Tamper Protection ignores it)
 function Get-RepairHealthChecks {
     param($State = $null, [bool]$DefenderActive = $false)
-    $results = New-Object System.Collections.Generic.List[object]
+    $results = [System.Collections.Generic.List[object]]::new()
     try {
         if (-not $State) { $State = Get-RepairState }
         $hint = '(option 2 > Fix problems can fix this)'
@@ -6739,7 +6750,7 @@ function Test-CheckupMenu {
 # devices and the virtual-machine / remote-session noise.
 function Select-DeviceProblems {
     param($Items)
-    $out = New-Object System.Collections.Generic.List[object]
+    $out = [System.Collections.Generic.List[object]]::new()
     foreach ($d in @($Items)) {
         if ($null -eq $d) { continue }
         $code = 0
@@ -6800,7 +6811,7 @@ function Get-DeviceProblemText {
 # at most $Max device lines, then "and N more" and a Device Manager hint.
 function Format-DeviceHealthChecks {
     param($Problems, [int]$Max = 5)
-    $results = New-Object System.Collections.Generic.List[object]
+    $results = [System.Collections.Generic.List[object]]::new()
     $list = @(@($Problems) | Where-Object { $null -ne $_ })
     if ($list.Count -eq 0) { return $results }
     $ordered = @($list | Where-Object { [int]$_.ConfigManagerErrorCode -ne 22 }) + @($list | Where-Object { [int]$_.ConfigManagerErrorCode -eq 22 })
@@ -7181,7 +7192,7 @@ function ConvertFrom-DisplayModeInfo {
 # callers wrap the call in @(), and @() does not unroll a single array written
 # by "return ,", so @(Get-DisplayModes) would be one item holding the real array.
 function Get-DisplayModes {
-    $out = New-Object System.Collections.Generic.List[object]
+    $out = [System.Collections.Generic.List[object]]::new()
     try {
         if (Initialize-DisplayInfoType) {
             foreach ($d in @([Lerxna.DisplayInfo]::Query())) {
@@ -7269,7 +7280,7 @@ function Test-OnBattery {
 # -Modes / -OnBattery replace the real scan (self-test). Plain return, see Get-DisplayModes.
 function Get-DisplayHealthChecks {
     param($Modes, $OnBattery)
-    $items = New-Object System.Collections.Generic.List[object]
+    $items = [System.Collections.Generic.List[object]]::new()
     try {
         if ($PSBoundParameters.ContainsKey('Modes')) {
             $list = @($Modes)
@@ -7851,7 +7862,7 @@ function Invoke-RepairSupportPin {
 # ---------------- for the PC report ----------------
 # The support status line, a pin warning, and (on Windows 10) one Windows 11 readiness line
 function Get-SupportHealthChecks {
-    $results = New-Object System.Collections.Generic.List[object]
+    $results = [System.Collections.Generic.List[object]]::new()
     try {
         if ($Script:Sys -and $Script:Sys.IsServer) { return $results.ToArray() }
         $st = Get-CurrentSupportStatus
@@ -8038,7 +8049,7 @@ function Get-RuntimeArchList {
 # What is installed. Runtimes = one entry per architecture; DirectX9 = the
 # old d3dx9_43.dll is present (only reported when a crash points to it).
 function Get-RuntimeStatus {
-    $list  = New-Object System.Collections.Generic.List[object]
+    $list  = [System.Collections.Generic.List[object]]::new()
     $archs = @(Get-RuntimeArchList)
     $is64  = [Environment]::Is64BitOperatingSystem
     $isArm = $archs -contains 'arm64'
@@ -8154,7 +8165,7 @@ function Get-RuntimeCrashEvidence {
 # -Status / -Evidence are only passed by the self-test.
 function Get-RuntimeHealthChecks {
     param($Status, $Evidence)
-    $results = New-Object System.Collections.Generic.List[object]
+    $results = [System.Collections.Generic.List[object]]::new()
     $where = " - $($Script:RuntimeWhere)"
     try {
         if ($null -eq $Status) { $Status = Get-RuntimeStatus }
@@ -8530,7 +8541,7 @@ function Get-ProcessSnapshot {
     $raw = @()
     try { $raw = @(Get-CimInstance -ClassName Win32_Process -Property $props -ErrorAction Stop) }
     catch { $raw = @(Get-CimSafe 'Win32_Process') }
-    $list = New-Object System.Collections.Generic.List[object]
+    $list = [System.Collections.Generic.List[object]]::new()
     foreach ($p in $raw) {
         if ($null -eq $p) { continue }
         $list.Add([pscustomobject]@{
@@ -8602,7 +8613,7 @@ function ConvertTo-ProcessActivity {
         $g.MemMB = $g.MemMB + ((ConvertTo-SlowNowNumber $p.WorkingSetSize) / 1MB)
     }
 
-    $out = New-Object System.Collections.Generic.List[object]
+    $out = [System.Collections.Generic.List[object]]::new()
     foreach ($key in $order) {
         $g = $groups[$key]
         if ($g.CPU -gt 100) { $g.CPU = [double]100 }
@@ -8622,7 +8633,7 @@ function Get-ServiceProcessMap {
         if ($null -eq $svc) { continue }
         $procId = [int](ConvertTo-SlowNowNumber $svc.ProcessId)
         if ($procId -le 0) { continue }
-        if (-not $map.ContainsKey($procId)) { $map[$procId] = New-Object System.Collections.Generic.List[object] }
+        if (-not $map.ContainsKey($procId)) { $map[$procId] = [System.Collections.Generic.List[object]]::new() }
         $map[$procId].Add([pscustomobject]@{ Name = [string]$svc.Name; DisplayName = [string]$svc.DisplayName })
     }
     return $map
@@ -9008,7 +9019,7 @@ function Get-NetworkConnection {
         Found = $false; InterfaceIndex = $null; Gateway = ''; Name = ''; Description = ''
         Medium = $null; LinkSpeed = $null; IsWifi = $false; IsEthernet = $false; IsMobile = $false; IsVirtual = $false
     }
-    $cands = New-Object System.Collections.Generic.List[object]
+    $cands = [System.Collections.Generic.List[object]]::new()
     if (Get-Command Get-NetRoute -ErrorAction SilentlyContinue) {
         try {
             $ifInfo = @{}
@@ -9251,7 +9262,7 @@ function Format-PingStats {
 # $Gateway can be $null (no router address to ping).
 function Get-PingAdvice {
     param($Gateway, $Internet, [bool]$IsWifi)
-    $out = New-Object System.Collections.Generic.List[object]
+    $out = [System.Collections.Generic.List[object]]::new()
     $gwKnown = [bool]($Gateway -and $Gateway.Sent -gt 0)
     $gwNoReply = $gwKnown -and $Gateway.Received -eq 0
     $gwBad = $gwKnown -and $Gateway.Received -gt 0 -and ($Gateway.AvgMs -gt 15 -or $Gateway.JitterMs -gt 10 -or $Gateway.LossPct -ge 2)
@@ -9819,7 +9830,7 @@ function Get-ThrottlePowerState {
 # -Sample / -OnBattery / -PowerSaver / -FirmwareEvents replace the real reads (self-test).
 function Get-ThrottleHealthChecks {
     param($Sample, $OnBattery, $PowerSaver, $FirmwareEvents)
-    $items = New-Object System.Collections.Generic.List[object]
+    $items = [System.Collections.Generic.List[object]]::new()
     try {
         $bat = $false; $saver = $false
         if (-not ($PSBoundParameters.ContainsKey('OnBattery') -and $PSBoundParameters.ContainsKey('PowerSaver'))) {
@@ -10261,7 +10272,7 @@ function Test-PowerSavingTweak {
               (-not (Test-Path -LiteralPath $fake)) -and ($Script:ChangeErrors -eq $realErrors)
         $fail += & $check $ok 'Power saving: a missing power setting is skipped without an error or a journal entry'
     } catch {
-        $fail += & $check $false "Power saving: missing setting check crashed: $($_.Exception.Message)"
+        $fail += & $check $false "Power saving: missing setting check crashed: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"
     } finally {
         $Script:JournalFile   = $realJournal
         $Script:CurrentRecord = $realRecord
@@ -10414,9 +10425,9 @@ function Get-GameDriveInfo {
 # Each: Source, Path, Drive ('D:'). Only folders that exist (and, for Steam and
 # Xbox, hold at least one game folder). Fast: no size scans.
 function Get-GameLibraryFolders {
-    $list = New-Object System.Collections.Generic.List[object]
+    $list = [System.Collections.Generic.List[object]]::new()
     $seen = @{}
-    $cands = New-Object System.Collections.Generic.List[object]
+    $cands = [System.Collections.Generic.List[object]]::new()
 
     # Steam (the same libraries the disk-space scan uses)
     try {
@@ -10477,7 +10488,7 @@ function Get-GameLibraryFolders {
 # USB / network / unknown drives, or when there are no game folders.
 function Get-GameDriveAdvice {
     param($Libraries, $SsdDrives)
-    $items = New-Object System.Collections.Generic.List[object]
+    $items = [System.Collections.Generic.List[object]]::new()
     $order = New-Object System.Collections.Generic.List[string]
     $byDrive = @{}
     foreach ($lib in @($Libraries)) {
@@ -10487,7 +10498,7 @@ function Get-GameDriveAdvice {
         if ($d -match '^[A-Z]$') { $d = "$($d):" }
         if ($d -notmatch '^[A-Z]:$') { continue }
         if (-not $byDrive.ContainsKey($d)) {
-            $byDrive[$d] = New-Object System.Collections.Generic.List[object]
+            $byDrive[$d] = [System.Collections.Generic.List[object]]::new()
             $order.Add($d)
         }
         $byDrive[$d].Add($lib)
@@ -10502,7 +10513,7 @@ function Get-GameDriveAdvice {
     }
 
     foreach ($d in $order) {
-        $libs = @($byDrive[$d])
+        $libs = $byDrive[$d].ToArray()
         $paths = New-Object System.Collections.Generic.List[string]
         $sources = @{}
         foreach ($l in $libs) {
@@ -10541,14 +10552,14 @@ function Get-GameDriveAdvice {
 # -Libraries lets the self-test pass its own list (Source, Path, Drive).
 function Get-GameDriveHealthChecks {
     param($Libraries)
-    $items = New-Object System.Collections.Generic.List[object]
+    $items = [System.Collections.Generic.List[object]]::new()
     try {
         if ($PSBoundParameters.ContainsKey('Libraries')) { $libs = @($Libraries | Where-Object { $_ }) }
         else { $libs = @(Get-GameLibraryFolders) }
         if ($libs.Count -eq 0) { return $items.ToArray() }
 
         $cache = @{}
-        $rows = New-Object System.Collections.Generic.List[object]
+        $rows = [System.Collections.Generic.List[object]]::new()
         foreach ($lib in $libs) {
             $info = Get-GameDriveInfo ([string]$lib.Drive) $cache
             if (-not $info) { continue }
@@ -10557,7 +10568,7 @@ function Get-GameDriveHealthChecks {
         if (@($rows | Where-Object { $_.MediaType -eq 'HDD' }).Count -eq 0) { return $items.ToArray() }
 
         # Only when games are on a hard disk: which fixed drives are SSDs, and how full
-        $ssds = New-Object System.Collections.Generic.List[object]
+        $ssds = [System.Collections.Generic.List[object]]::new()
         foreach ($d in @([System.IO.DriveInfo]::GetDrives())) {
             try {
                 if ($d.DriveType -ne [System.IO.DriveType]::Fixed) { continue }
@@ -10613,7 +10624,7 @@ function Test-GameDriveCheck {
         $r = @(Get-GameDriveAdvice $null $null)
         $fail += & $check ($r.Count -eq 0) 'Game drive: $null input -> nothing'
     } catch {
-        Write-TestResult $false "Game drive: advice rules threw: $($_.Exception.Message)"
+        Write-TestResult $false "Game drive: advice rules threw: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"
         $fail++
     }
 
@@ -10834,7 +10845,7 @@ function Test-PowerRequestsOutput {
 # Callers should wrap the result in @().
 function Get-PowerRequestsFromText {
     param([string[]]$Lines)
-    $result = New-Object System.Collections.Generic.List[object]
+    $result = [System.Collections.Generic.List[object]]::new()
     $section = $null
     $prev = $null
     $index = -1
@@ -10930,7 +10941,7 @@ function Test-WakeTimerNormal {
 # Returns objects: Kind, Owner, Text, Reason, Normal. Callers should wrap the result in @().
 function Get-WakeTimersFromText {
     param([string[]]$Lines)
-    $result = New-Object System.Collections.Generic.List[object]
+    $result = [System.Collections.Generic.List[object]]::new()
     $last = $null
     foreach ($raw in @($Lines)) {
         $t = ([string]$raw).Trim()
@@ -11049,7 +11060,7 @@ function Get-WakeSourceAdvice {
 # Callers should wrap the result in @().
 function Get-RecentWakeEvents {
     param([int]$Days = 7, [int]$Max = 5)
-    $list = New-Object System.Collections.Generic.List[object]
+    $list = [System.Collections.Generic.List[object]]::new()
     $events = @()
     try {
         $filter = @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Power-Troubleshooter'; Id = 1; StartTime = (Get-Date).AddDays(-$Days) }
