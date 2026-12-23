@@ -1700,6 +1700,16 @@ function Initialize-Tweaks {
                     elseif ($s.IsSSD) { "Your Windows drive is an SSD - SysMain gives very little benefit here." }
                     else { "Helps on hard drives, does very little on SSDs." }
 
+    # Hybrid-graphics laptop (integrated + dedicated GPU): find games that may run on the slow GPU
+    $iGpuCount = @($s.GPUs | Where-Object { $_ -match 'Intel|Radeon\(TM\) Graphics|Radeon Graphics|Vega|780M|680M|890M' }).Count
+    $hybrid    = [bool]($s.IsLaptop -and $s.HasDedicated -and $iGpuCount -ge 1 -and $s.Build -ge 17763)
+    $games     = @()
+    if ($hybrid) { $games = @(Get-DetectedGames) }
+    $dGpuName  = @($s.GPUs | Where-Object { $_ -match 'NVIDIA|Radeon RX|Radeon Pro|Arc' }) | Select-Object -First 1
+    if (-not $dGpuName) { $dGpuName = 'dedicated graphics card' }
+    $gameNames = (@($games | Select-Object -First 8 | ForEach-Object { [System.IO.Path]::GetFileName($_) }) -join ', ')
+    if ($games.Count -gt 8) { $gameNames += ", and $($games.Count - 8) more" }
+
     $Script:Tweaks = @(
         # ---------------- PERFORMANCE ----------------
         @{ Cat = 'Performance'; Title = 'Visual effects'; Rec = $true; Explorer = $true
@@ -1842,6 +1852,34 @@ function Initialize-Tweaks {
                Set-Reg 'HKCU:\Control Panel\Accessibility\StickyKeys' 'Flags' '506' 'String'
                Set-Reg 'HKCU:\Control Panel\Accessibility\ToggleKeys' 'Flags' '58' 'String'
                Set-Reg 'HKCU:\Control Panel\Accessibility\Keyboard Response' 'Flags' '122' 'String'
+           } }
+
+        @{ Cat = 'Gaming'; Title = 'Run games on the fast graphics card'; Rec = $true
+           Show = ($hybrid -and $games.Count -gt 0)
+           Q = "Make your $($games.Count) detected game(s) always use the $($dGpuName)?"
+           Note = "$gameNames`nUses more battery while gaming."
+           Action = {
+               $k = 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences'
+               $list = @(Get-DetectedGames)
+               if ($list.Count -eq 0) { Info 'No games found.'; return }
+               foreach ($exe in $list) {
+                   $cur = Get-RegValue $k $exe
+                   # Only change games set to "Let Windows decide" (0) / "Power saving" (1) or not set at all
+                   if ($null -eq $cur -or ([string]$cur -match '^GpuPreference=[01];$')) {
+                       Set-Reg $k $exe 'GpuPreference=2;' 'String'
+                   }
+               }
+           } }
+
+        @{ Cat = 'Gaming'; Title = 'Optimizations for windowed games'
+           Show = ($s.Build -ge 22621)
+           Q = 'Turn on "Optimizations for windowed games"? (lower input lag in borderless/windowed games)'
+           Note = "Windows 11 24H2 may already have this on. Turn it off in Settings > Display > Graphics if a game misbehaves."
+           Action = {
+               $k = 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences'
+               $cur = [string](Get-RegValue $k 'DirectXUserGlobalSettings')
+               $new = Set-DxGlobalSetting $cur 'SwapEffectUpgradeEnable' '1'
+               Set-Reg $k 'DirectXUserGlobalSettings' $new 'String'
            } }
 
         # ---------------- PRIVACY ----------------
@@ -3389,6 +3427,227 @@ function Test-TweakFixes {
 }
 
 # ============================================================
+# GAMING: GPU PREFERENCE + WINDOWED GAME OPTIMIZATIONS
+# Per-app GPU choice and "Optimizations for windowed games" live in
+# HKCU\Software\Microsoft\DirectX\UserGpuPreferences - the same
+# values Settings > Display > Graphics writes.
+# ============================================================
+$Script:GpuExeExclude = 'unins|crash|redist|setup|launcher|EasyAntiCheat|BattlEye|UnityCrashHandler|dxsetup|vc_redist|vcredist|dotnet|helper|report'
+
+# Library folders listed in Steam's libraryfolders.vdf text
+function Get-GpuSteamLibraries {
+    param([string]$VdfText)
+    $out = New-Object System.Collections.Generic.List[string]
+    if (-not $VdfText) { return }
+    $opts = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+    foreach ($m in [regex]::Matches($VdfText, '"path"\s+"([^"]+)"', $opts)) {
+        $p = $m.Groups[1].Value -replace '\\\\', '\'
+        if ($p -and -not $out.Contains($p)) { $out.Add($p) }
+    }
+    return $out.ToArray()
+}
+
+# Full paths of installed games: Windows' own game detection + Steam libraries
+function Get-DetectedGames {
+    $cands = New-Object System.Collections.Generic.List[string]
+
+    # 1) Games Windows has recognised (Game Bar / Game Mode)
+    try {
+        $root = Open-RegKey 'HKCU:\System\GameConfigStore\Children'
+        if ($root) {
+            try {
+                foreach ($n in @($root.GetSubKeyNames())) {
+                    try {
+                        $sk = $root.OpenSubKey($n)
+                        if ($sk) {
+                            try {
+                                $v = $sk.GetValue('MatchedExeFullPath', $null)
+                                if ($v -is [string] -and $v) { $cands.Add($v) }
+                            } finally { $sk.Close() }
+                        }
+                    } catch {}
+                }
+            } finally { $root.Close() }
+        }
+    } catch {}
+
+    # 2) Steam games
+    try {
+        $steam = [string](Get-RegValue 'HKCU:\Software\Valve\Steam' 'SteamPath')
+        if ($steam) {
+            $steam = $steam.Replace('/', '\').TrimEnd('\')
+            $libs = New-Object System.Collections.Generic.List[string]
+            $libs.Add($steam)
+            $vdf = "$steam\steamapps\libraryfolders.vdf"
+            if (Test-FileExists $vdf) {
+                $text = ''
+                try { $text = [System.IO.File]::ReadAllText($vdf) } catch {}
+                foreach ($l in @(Get-GpuSteamLibraries $text)) {
+                    $l = ([string]$l).Replace('/', '\').TrimEnd('\')
+                    if ($l -and -not ($libs -contains $l)) { $libs.Add($l) }
+                }
+            }
+            foreach ($lib in $libs) {
+                try {
+                    $common = "$lib\steamapps\common"
+                    if (-not (Test-Path -LiteralPath $common -PathType Container)) { continue }
+                    foreach ($game in @(Get-ChildItem -LiteralPath $common -Directory -Force -ErrorAction SilentlyContinue)) {
+                        $dirs = @($game) + @(Get-ChildItem -LiteralPath $game.FullName -Directory -Force -ErrorAction SilentlyContinue)
+                        foreach ($d in $dirs) {
+                            foreach ($f in @(Get-ChildItem -LiteralPath $d.FullName -Filter '*.exe' -File -Force -ErrorAction SilentlyContinue)) {
+                                if ($f.Extension -eq '.exe' -and $f.Length -gt 20MB -and $f.Name -notmatch $Script:GpuExeExclude) {
+                                    $cands.Add($f.FullName)
+                                }
+                            }
+                        }
+                    }
+                } catch {}
+            }
+        }
+    } catch {}
+
+    # Unique paths (case-insensitive) of files that really exist
+    $seen = @{}
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($c in $cands) {
+        $key = $c.ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        if (Test-FileExists $c) { $out.Add($c) }
+    }
+    return $out.ToArray()
+}
+
+# Sets one Name=Value pair inside a "a=1;b=2;" string, keeping every other pair and their order
+function Set-DxGlobalSetting {
+    param([string]$Current, [string]$Name, [string]$Value)
+    $pairs = New-Object System.Collections.Generic.List[string]
+    $found = $false
+    foreach ($part in @(([string]$Current) -split ';')) {
+        $t = $part.Trim()
+        if (-not $t) { continue }
+        $key = ($t -split '=', 2)[0].Trim()
+        if ($key -eq $Name) {
+            if (-not $found) { $pairs.Add("$Name=$Value"); $found = $true }
+            continue
+        }
+        $pairs.Add($t)
+    }
+    if (-not $found) { $pairs.Add("$Name=$Value") }
+    return ((@($pairs) -join ';') + ';')
+}
+
+function Test-GpuPreference {
+    param([switch]$RoundTrip)
+    $fails = 0
+
+    # Set-DxGlobalSetting
+    $cases = @(
+        @('', 'SwapEffectUpgradeEnable=1;'),
+        @('VRROptimizeEnable=0;', 'VRROptimizeEnable=0;SwapEffectUpgradeEnable=1;'),
+        @('SwapEffectUpgradeEnable=0;VRROptimizeEnable=1;', 'SwapEffectUpgradeEnable=1;VRROptimizeEnable=1;'),
+        @('SwapEffectUpgradeEnable=1;', 'SwapEffectUpgradeEnable=1;')
+    )
+    foreach ($c in $cases) {
+        $got = Set-DxGlobalSetting $c[0] 'SwapEffectUpgradeEnable' '1'
+        $ok = ($got -ceq $c[1])
+        if (-not $ok) { $fails++ }
+        Write-TestResult $ok ("Set-DxGlobalSetting '{0}' -> '{1}' (got '{2}')" -f $c[0], $c[1], $got)
+    }
+
+    # Steam libraryfolders.vdf parsing
+    $vdf = "`"libraryfolders`"`n{`n`t`"0`"`n`t{`n`t`t`"path`"`t`t`"C:\\Program Files (x86)\\Steam`"`n`t`t`"apps`" { `"228980`" `"123`" }`n`t}`n`t`"1`"`n`t{`n`t`t`"path`"`t`t`"D:\\SteamLibrary`"`n`t}`n}"
+    $libs = @(Get-GpuSteamLibraries $vdf)
+    $ok = ($libs.Count -eq 2 -and $libs[0] -eq 'C:\Program Files (x86)\Steam' -and $libs[1] -eq 'D:\SteamLibrary')
+    if (-not $ok) { $fails++ }
+    Write-TestResult $ok "Steam library list parsed ($($libs.Count) found: $($libs -join ' | '))"
+    $ok = (@(Get-GpuSteamLibraries '').Count -eq 0)
+    if (-not $ok) { $fails++ }
+    Write-TestResult $ok 'Steam library list: empty text gives no folders'
+
+    # Game detection must never throw
+    $found = @()
+    try {
+        $found = @(Get-DetectedGames)
+        Write-TestResult $true "Get-DetectedGames ran ($($found.Count) game(s) found)"
+    } catch {
+        $fails++
+        Write-TestResult $false "Get-DetectedGames threw: $($_.Exception.Message)"
+    }
+
+    if (-not $RoundTrip) { return [int]$fails }
+    if ($Script:Preview) {
+        Write-Host "         (GPU preference round trip skipped in preview mode)" -ForegroundColor DarkGray
+        return [int]$fails
+    }
+
+    # Round trip: fake a detected game (notepad), apply the tweak, undo it
+    $title    = 'GPU self-test'
+    $children = 'HKCU:\System\GameConfigStore\Children'
+    $testKey  = "$children\LerxnaSelfTest"
+    $prefKey  = 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences'
+    $exe      = "$env:windir\System32\notepad.exe"
+    $before   = Get-RegState $prefKey $exe
+    $created  = Get-MissingKeyRoot $testKey
+    try {
+        Write-RegData $testKey 'MatchedExeFullPath' $exe 'String'
+
+        $ok = (@(Get-DetectedGames) -contains $exe)
+        if (-not $ok) { $fails++ }
+        Write-TestResult $ok 'Get-DetectedGames finds a game from GameConfigStore'
+
+        $tw = @($Script:Tweaks | Where-Object { $_.Title -eq 'Run games on the fast graphics card' }) | Select-Object -First 1
+        if (-not $tw) {
+            $fails++
+            Write-TestResult $false "Tweak 'Run games on the fast graphics card' not found in the tweak list"
+        } else {
+            Start-TweakRecord $title $false
+            try { & $tw.Action | Out-Null } finally { $Script:CurrentRecord = $null }
+
+            $now = [string](Get-RegValue $prefKey $exe)
+            $ok = ($now -eq 'GpuPreference=2;' -or ($before.Exists -and -not ([string]$before.Value -match '^GpuPreference=[01];$')))
+            if (-not $ok) { $fails++ }
+            Write-TestResult $ok "GPU preference set for the test game (now: '$now')"
+
+            $rec = @(Get-TweakJournal | Where-Object { $_.Title -eq $title }) | Select-Object -First 1
+            if ($rec) {
+                $undoFails = Undo-TweakRecord $rec
+                $ok = ($undoFails -eq 0)
+                if (-not $ok) { $fails++ }
+                Write-TestResult $ok 'GPU preference undo ran without errors'
+            } elseif (-not $before.Exists) {
+                $fails++
+                Write-TestResult $false 'GPU preference change was not recorded in the undo journal'
+            }
+
+            $after = Get-RegState $prefKey $exe
+            $ok = ((Format-RegState $after) -ceq (Format-RegState $before))
+            if (-not $ok) { $fails++ }
+            Write-TestResult $ok "GPU preference back to original after undo ($(Format-RegState $after))"
+        }
+    } catch {
+        $fails++
+        Write-TestResult $false "GPU preference round trip: $($_.Exception.Message)"
+    } finally {
+        $Script:CurrentRecord = $null
+        try { Remove-RegData $testKey 'MatchedExeFullPath' } catch {}
+        try {
+            $parent = Open-RegKey $children -Write
+            if ($parent) { try { $parent.DeleteSubKeyTree('LerxnaSelfTest', $false) } finally { $parent.Close() } }
+        } catch {}
+        if ($created -and $created -ne $testKey) { try { Remove-RegTreeIfEmpty $created } catch {} }
+        try {
+            $left = @(Get-TweakJournal | Where-Object { $_.Title -eq $title })
+            if ($left.Count) { Save-TweakJournal @(Get-TweakJournal | Where-Object { $_.Title -ne $title }) }
+        } catch {}
+    }
+    $ok = (-not (Test-RegKey $testKey)) -and (@(Get-TweakJournal | Where-Object { $_.Title -eq $title }).Count -eq 0)
+    if (-not $ok) { $fails++ }
+    Write-TestResult $ok 'GPU self-test cleaned up (test key and journal record gone)'
+    return [int]$fails
+}
+
+# ============================================================
 # SELF-TEST (run by GitHub Actions on a real Windows machine)
 #   -SelfTest              : scan + preview every tweak, change nothing
 #   -SelfTest -RoundTrip   : also APPLY every tweak, UNDO it, and check
@@ -3527,6 +3786,7 @@ function Invoke-SelfTest {
     $failures += [int](Test-MemoryIntegrityTweak)
     $failures += [int](Test-SmallFixes)
     $failures += [int](Test-TweakFixes)
+    $failures += [int](Test-GpuPreference -RoundTrip:$RoundTrip)
 
     Write-Host ""
     if ($failures -eq 0) { Write-Host "SELF-TEST PASSED" -ForegroundColor Green; return 0 }
