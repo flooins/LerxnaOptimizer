@@ -4937,44 +4937,53 @@ function Test-ChangeStillApplied {
     return $null
 }
 
-# One line saying what a changed-back setting is now, e.g. "HKCU\...\X is 1 (0x1) again"
+# One line saying what a changed-back setting is now, e.g. "HKCU\...\X is 1 (0x1) again".
+# -Restored: the Test-ChangeRestored result if the caller already has it.
+# "is now X" lines (a third value, not the original) get a note that it may have been the user.
 function Get-DriftText {
-    param($Change)
+    param($Change, $Restored = $null)
     $back = $false
-    try { $back = [bool](Test-ChangeRestored $Change) } catch {}
+    if ($null -ne $Restored) { $back = [bool]$Restored }
+    else { try { $back = [bool](Test-ChangeRestored $Change) } catch {} }
     # "again" = back to the value it had before the tweak; "now" = something else
     $is = if ($back) { 'is {0} again' } else { 'is now {0}' }
+    $text = $null
     switch ([string]$Change.Kind) {
         'Reg' {
             $label = Get-RegLabel $Change.Path $Change.Name
-            return ("$label " + ($is -f (Format-RegState (Get-RegState $Change.Path $Change.Name))))
+            $text = "$label " + ($is -f (Format-RegState (Get-RegState $Change.Path $Change.Name)))
         }
         'Service' {
             $st = Get-ServiceState $Change.Name
             $now = if ($st) { Format-StartType $st } else { 'missing' }
-            return ("service $($Change.Name) " + ($is -f $now))
+            $text = "service $($Change.Name) " + ($is -f $now)
         }
-        'Task'  { return ("scheduled task $($Change.TaskPath)$($Change.TaskName) " + ($is -f 'enabled')) }
+        'Task'  { $text = "scheduled task $($Change.TaskPath)$($Change.TaskName) " + ($is -f 'enabled') }
         'Power' {
             $cur = Get-ActivePowerScheme
             $now = if ($cur) { $cur.Name } else { 'unknown' }
-            return ('the power plan ' + ($is -f $now))
+            $text = 'the power plan ' + ($is -f $now)
         }
         'PowerValue' {
             $what = switch ([string]$Change.Setting) { 'STANDBYIDLE' { 'Sleep after' } 'HIBERNATEIDLE' { 'Hibernate after' } default { [string]$Change.Setting } }
             $now = Format-Timeout (Get-PowerValueAC $Change.Scheme $Change.Sub $Change.Setting)
-            return ("$what (plugged in) " + ($is -f $now))
+            $text = "$what (plugged in) " + ($is -f $now)
         }
         'Hibernate' {
             $now = if (Get-HibernateOn) { 'on' } else { 'off' }
-            return ('hibernation ' + ($is -f $now))
+            $text = 'hibernation ' + ($is -f $now)
         }
         default { return [string](Get-ChangeDescription $Change) }
     }
+    if (-not $back) { $text += $Script:DriftMineSuffix }
+    return [string]$text
 }
 
 # Which applied tweaks did something change back? One object per tweak:
-# @{ Title; Count; Details = string[]; Build; Date }, in journal order (last applied last).
+# @{ Title; Count; Details = string[]; Mine; Build; Date }, in journal order (last applied last).
+# Mine = how many of those settings now have a third value (not the original one),
+# i.e. someone picked a different setting - maybe the user.
+# Records that aren't tweaks ($Script:DriftIgnoreTitles, or only notes) are skipped.
 # -Fast only reads the registry and services (no powercfg / Task Scheduler), for the PC report.
 function Get-TweakDrift {
     param([switch]$Fast)
@@ -4993,11 +5002,15 @@ function Get-TweakDrift {
         }
     }
 
+    $ignore = @($Script:DriftIgnoreTitles)
     $result = New-Object System.Collections.Generic.List[object]
     for ($i = 0; $i -lt $journal.Count; $i++) {
         $r = $journal[$i]
+        if ($ignore -contains [string]$r.Title) { continue }
         $changes = @($r.Changes | Where-Object { $_ })
+        if (@($changes | Where-Object { [string]$_.Kind -ne 'Note' }).Count -eq 0) { continue }
         $details = New-Object System.Collections.Generic.List[string]
+        $mine = 0
         for ($j = 0; $j -lt $changes.Count; $j++) {
             $c = $changes[$j]
             $id = [string]$c.Id
@@ -5008,13 +5021,17 @@ function Get-TweakDrift {
             $applied = $null
             try { $applied = Test-ChangeStillApplied $c } catch { $applied = $null }
             if ($null -eq $applied -or $applied) { continue }
+            # Back to the original value (Windows / an app reset it) or a third value (maybe the user)?
+            $back = $false
+            try { $back = [bool](Test-ChangeRestored $c) } catch { $back = $false }
+            if (-not $back) { $mine++ }
             $text = ''
-            try { $text = [string](Get-DriftText $c) } catch { $text = [string]$c.Id }
+            try { $text = [string](Get-DriftText $c $back) } catch { $text = [string]$c.Id }
             $details.Add($text)
         }
         if ($details.Count -gt 0) {
             $result.Add([pscustomobject]@{
-                Title = [string]$r.Title; Count = $details.Count; Details = $details.ToArray(); Build = $r.Build; Date = $r.Date
+                Title = [string]$r.Title; Count = $details.Count; Details = $details.ToArray(); Mine = $mine; Build = $r.Build; Date = $r.Date
             })
         }
     }
@@ -5034,7 +5051,7 @@ function Invoke-DriftCheck {
     $total = 0
     foreach ($d in $drift) { $total += [int]$d.Count }
     $names = @($drift | ForEach-Object { "$($_.Title) ($($_.Count))" }) -join ', '
-    Warn ("Windows changed back {0} setting(s) in {1} tweak(s): {2}" -f $total, $drift.Count, $names)
+    Warn ("{0} setting(s) in {1} tweak(s) were changed back (by a Windows update, another app or you): {2}" -f $total, $drift.Count, $names)
 
     $curBuild = 0
     if ($Script:Sys -and $Script:Sys.Build) { $curBuild = [int]$Script:Sys.Build } elseif ($OSBuild) { $curBuild = [int]$OSBuild }
@@ -5051,48 +5068,88 @@ function Invoke-DriftCheck {
 
     if (-not $Script:Sys) { $Script:Sys = Get-SystemProfile }
     Initialize-Tweaks | Out-Null
-    $todo = @()
-    $cant = @()
+    # $safe: can be re-applied from here. $manual: removes apps / needs care - never re-run from here.
+    $safe   = New-Object System.Collections.Generic.List[object]
+    $manual = New-Object System.Collections.Generic.List[string]
+    $cant   = New-Object System.Collections.Generic.List[string]
     foreach ($d in $drift) {
-        $t = @($Script:Tweaks | Where-Object { $_.Title -eq $d.Title -and ($null -eq $_.Show -or $_.Show) }) | Select-Object -First 1
-        if ($t) { $todo += $t } else { $cant += $d.Title }
+        $t = Get-DriftTweak $d.Title
+        if (-not $t) { $cant.Add([string]$d.Title); continue }
+        if (Test-DriftReapplySafe $t) { $safe.Add([pscustomobject]@{ Tweak = $t; Title = [string]$d.Title; Mine = ([int]$d.Mine -gt 0) }) }
+        else { $manual.Add([string]$d.Title) }
     }
-    if ($cant.Count -gt 0) {
-        Write-Host ""
-        foreach ($c in $cant) { Info "$c - can't re-apply (no longer applies to this PC)" }
-    }
-    if ($todo.Count -eq 0) { return }
+    if ($cant.Count -gt 0 -or $manual.Count -gt 0) { Write-Host "" }
+    foreach ($c in $cant) { Info "$c - can't re-apply (no longer applies to this PC)" }
+    foreach ($m in $manual) { Info "$m - not re-applied automatically (it removes apps / needs care). Re-apply it from System tweaks (option 2) if you want." }
+    if ($safe.Count -eq 0) { return }
 
     $note = "Only puts back what the tweaks set. Undo still takes your PC back to how it was before."
     if ($Script:Preview) { $note += "`nPreview mode: this only shows what would change." }
-    if (-not (Ask "Re-apply them?" 'REC' $note)) { Info "Nothing was changed."; return }
+    $selected = New-Object System.Collections.Generic.List[object]
+    if ($safe.Count -eq 1) {
+        $one = $safe[0]
+        $tag = 'REC'
+        if ($one.Mine) { $tag = 'CHOICE'; $note = "Some of it may have been changed by you.`n" + $note }
+        if (Ask "Re-apply '$($one.Title)'?" $tag $note) { $selected.Add($one) }
+    } else {
+        $anyMine = @($safe | Where-Object { $_.Mine }).Count -gt 0
+        Write-Host ""
+        Write-Host "   Tweaks that can be re-applied:" -ForegroundColor White
+        for ($i = 0; $i -lt $safe.Count; $i++) {
+            $mark = ''
+            if ($safe[$i].Mine) { $mark = '  (maybe changed by you)' }
+            Write-Host ("   {0,3}. {1}{2}" -f ($i + 1), $safe[$i].Title, $mark)
+        }
+        foreach ($line in ($note -split "`n")) { Write-Host "     $line" -ForegroundColor DarkGray }
+        $prompt = '[A] re-apply all, [P] pick, [0] none:'
+        if ($anyMine) { $prompt = '[A] re-apply all (except ones you may have changed yourself), [P] pick, [0] none:' }
+        $choice = Read-Choice $prompt @('A', 'P', '0')
+        if ($choice -eq 'A') {
+            foreach ($s in $safe) { if (-not $s.Mine) { $selected.Add($s) } }
+        } elseif ($choice -eq 'P') {
+            $hint = 'Numbers to re-apply (e.g. 1,3,5-7):'
+            if ($anyMine) { $hint = 'Numbers to re-apply (e.g. 1,3,5-7), A = all except ones you may have changed yourself:' }
+            foreach ($n in @(Read-DriftPick $hint $safe)) { $selected.Add($safe[$n - 1]) }
+        }
+    }
+    if ($selected.Count -eq 0) { Info "Nothing was changed."; return }
 
     Write-Host ""
     $done = @()
-    foreach ($t in $todo) { Invoke-Tweak $t; $done += $t.Title }
+    foreach ($s in $selected) { Invoke-Tweak $s.Tweak; $done += $s.Title }
 
     if (-not $Script:Preview) {
-        # A re-applied tweak can overlap a later one (e.g. both pick a power plan):
-        # re-apply, once, any other tweak that now shows up as changed back
+        # A re-applied tweak can overlap another one (e.g. both pick a power plan). Only offer to
+        # re-apply, once, safe tweaks that were fine before - never ones the user left out above.
+        $before = @($drift | ForEach-Object { [string]$_.Title })
         $more = @()
         foreach ($d in @(Get-TweakDrift)) {
-            if ($done -contains $d.Title) { continue }
-            $t = @($Script:Tweaks | Where-Object { $_.Title -eq $d.Title -and ($null -eq $_.Show -or $_.Show) }) | Select-Object -First 1
-            if ($t) { $more += $t }
+            if ($done -contains $d.Title -or $before -contains $d.Title) { continue }
+            $t = Get-DriftTweak $d.Title
+            if ($t -and (Test-DriftReapplySafe $t)) { $more += $t }
         }
-        foreach ($t in $more) { Invoke-Tweak $t; $done += $t.Title }
+        if ($more.Count -gt 0) {
+            $moreNames = @($more | ForEach-Object { $_.Title }) -join ', '
+            if (Ask "Re-applying changed a setting that $moreNames also set. Re-apply $moreNames too?" 'REC') {
+                Info "Also re-applying: $moreNames"
+                foreach ($t in $more) { Invoke-Tweak $t; $done += $t.Title }
+            }
+        }
     }
 
     if ($Script:NeedsExplorerRestart) { Restart-Explorer }
     Write-Host ""
     if ($Script:Preview) { Done "Preview finished - nothing was changed."; return }
-    $left = @(Get-TweakDrift)
-    if ($left.Count -eq 0) { Done "All your tweaks are back in place." }
+    $left   = @(Get-TweakDrift)
+    $stuck  = @($left | Where-Object { $done -contains $_.Title })
+    $notYet = @($left | Where-Object { $done -notcontains $_.Title })
+    if ($stuck.Count -eq 0) { Done "The tweak(s) you picked are back in place." }
     else {
         $n = 0
-        foreach ($d in $left) { $n += [int]$d.Count }
-        Warn ("{0} setting(s) are still changed back: {1}. Windows or a policy (e.g. from your organization) keeps resetting them." -f $n, (@($left | ForEach-Object { $_.Title }) -join ', '))
+        foreach ($d in $stuck) { $n += [int]$d.Count }
+        Warn ("{0} setting(s) are still changed back: {1}. Windows or a policy (e.g. from your organization) keeps resetting them." -f $n, (@($stuck | ForEach-Object { $_.Title }) -join ', '))
     }
+    if ($notYet.Count -gt 0) { Info ("Not re-applied: {0}" -f (@($notYet | ForEach-Object { $_.Title }) -join ', ')) }
     if ($Script:NeedsReboot) { Info "Restart your PC so every change takes effect." }
 }
 
@@ -5104,7 +5161,7 @@ function Get-DriftTip {
         if ($drift.Count -eq 0) { return $null }
         $n = 0
         foreach ($d in $drift) { $n += [int]$d.Count }
-        return ("Windows changed back {0} setting(s) from {1} of your tweaks (big updates do that) - 'Did Windows undo my tweaks?' in PC check-up puts them back." -f $n, $drift.Count)
+        return ("{0} setting(s) from {1} of your tweaks were changed back (often by big Windows updates) - 'Did Windows undo my tweaks?' in PC check-up shows which and lets you put them back." -f $n, $drift.Count)
     } catch { return $null }
 }
 
@@ -5154,6 +5211,21 @@ function Test-TweakDrift {
         $fail += & $check $false "Drift: Test-ChangeStillApplied crashed: $($_.Exception.Message)"
     }
 
+    # --- risky tweaks (remove apps, Caution, can't round-trip) are never re-applied automatically ---
+    try {
+        if (-not $Script:Sys) { $Script:Sys = Get-SystemProfile }
+        if (-not $Script:Tweaks) { Initialize-Tweaks | Out-Null }
+        foreach ($name in @('Remove OneDrive', 'Remove built-in bloat apps', 'Turn off Memory Integrity')) {
+            $t = @($Script:Tweaks | Where-Object { $_.Title -eq $name }) | Select-Object -First 1
+            $fail += & $check (($null -ne $t) -and ((Test-DriftReapplySafe $t) -eq $false)) "Drift: '$name' is not re-applied automatically"
+        }
+        $t = @($Script:Tweaks | Where-Object { $_.Title -eq 'Dark mode' }) | Select-Object -First 1
+        $fail += & $check (($null -ne $t) -and ((Test-DriftReapplySafe $t) -eq $true)) "Drift: 'Dark mode' can be re-applied"
+        $fail += & $check ((Test-DriftReapplySafe $null) -eq $false) 'Drift: a missing tweak is never re-applied'
+    } catch {
+        $fail += & $check $false "Drift: re-apply safety checks crashed: $($_.Exception.Message)"
+    }
+
     # --- Get-TweakDrift + Save-JournalChange on a throwaway journal file (no system changes) ---
     $realJournal = $Script:JournalFile
     $realRecord  = $Script:CurrentRecord
@@ -5182,6 +5254,24 @@ function Test-TweakDrift {
         $fail += & $check $ok 'Drift: when the last tweak was changed back it is reported with 1 setting and its registry path'
         $tip = Get-DriftTip
         $fail += & $check (($tip -is [string]) -and ($tip -match '1 setting')) "Drift: PC report tip shows the changed-back setting ($tip)"
+        $ok = ($d.Count -eq 1) -and ([int]$d[0].Mine -eq 0) -and ([string]@($d[0].Details)[0] -notlike '*maybe you*')
+        $fail += & $check $ok 'Drift: a setting back at its original value is not blamed on the user'
+
+        # The value had 5 before the tweak, the tweak set 1, now it's missing: a third value -> maybe the user
+        $third = [pscustomobject]@{
+            Title = 'Drift test C'; Date = '2026-01-01 00:00'; Explorer = $false; Build = 19045
+            Changes = @([pscustomobject]@{ Kind = 'Reg'; Path = $missing; Name = 'Value'; Existed = $true; OldKind = 'DWord'; OldValue = 5
+                                           CreatedKey = $null; Id = $regId; NewExists = $true; NewKind = 'DWord'; NewValue = 1 })
+        }
+        Save-TweakJournal @($third)
+        $d = @(Get-TweakDrift)
+        $ok = ($d.Count -eq 1) -and ([int]$d[0].Mine -eq 1) -and ([string]@($d[0].Details)[0] -like '*maybe you*')
+        $fail += & $check $ok 'Drift: a setting changed to a third value says someone (maybe you) picked it'
+
+        # Records that aren't tweaks are never reported, even when their setting changed back
+        Save-TweakJournal @((& $mk 'Remove Windows.old' $true))
+        $d = @(Get-TweakDrift)
+        $fail += & $check ($d.Count -eq 0) "Drift: a 'Remove Windows.old' record is not reported as a changed-back tweak"
 
         $oldStyle = [pscustomobject]@{ Title = 'Drift test old'; Date = '2025-01-01 00:00'; Explorer = $false
                                        Changes = @([pscustomobject]@{ Kind = 'Reg'; Path = $missing; Name = 'Value'; Existed = $false; OldKind = $null; OldValue = $null; CreatedKey = $null; Id = $regId }) }
@@ -7196,6 +7286,53 @@ function Get-SteamRoot {
     $machine = [string](Get-RegValue 'HKLM:\SOFTWARE\WOW6432Node\Valve\Steam' 'InstallPath')
     if (-not $machine) { $machine = [string](Get-RegValue 'HKLM:\SOFTWARE\Valve\Steam' 'InstallPath') }
     return (Select-SteamRoot $user $machine)
+}
+
+# ============================================================
+# TWEAK DRIFT: WHAT IS SAFE TO RE-APPLY
+# Used by Invoke-DriftCheck / Get-TweakDrift. Some journal records
+# aren't tweaks (Windows.old cleanup, app updates, the GPU test) and
+# some tweaks must never be re-run behind the user's back (they remove
+# apps, open menus, or need care).
+# ============================================================
+
+# Journal records that aren't tweaks: the drift check ignores them
+$Script:DriftIgnoreTitles = @('Remove Windows.old', 'App updates (winget)', 'GPU self-test')
+
+# Added to a drift detail line when a setting has a third value (not the original one)
+$Script:DriftMineSuffix = ' (someone picked a different setting - maybe you)'
+
+# Can the drift check re-apply this tweak? Not if it is interactive (app removal menus),
+# can't be undone exactly (NoRoundTrip, e.g. Remove OneDrive) or is marked Caution.
+function Test-DriftReapplySafe {
+    param($Tweak)
+    if ($null -eq $Tweak) { return $false }
+    return -not ($Tweak.Interactive -or $Tweak.NoRoundTrip -or $Tweak.Caution)
+}
+
+# The tweak (from $Script:Tweaks) with this title that applies to this PC, or $null
+function Get-DriftTweak {
+    param([string]$Title)
+    $t = @($Script:Tweaks | Where-Object { $_ -and $_.Title -eq $Title -and ($null -eq $_.Show -or $_.Show) }) | Select-Object -First 1
+    return $t
+}
+
+# Asks which of the listed tweaks to re-apply; returns their numbers (1-based).
+# "A" / "all" = every one except those the user may have changed (Mine).
+# Never asks in non-interactive mode.
+function Read-DriftPick {
+    param([string]$Prompt, $Items)
+    $list = @($Items)
+    if ($Script:NonInteractive -or $list.Count -eq 0) { return @() }
+    Write-Host "  $Prompt " -ForegroundColor White -NoNewline
+    $txt = ''
+    try { $txt = [string](Read-Host) } catch { $txt = '' }
+    if ($txt -match '^\s*(a|all|\*)\s*$') {
+        $nums = @()
+        for ($i = 0; $i -lt $list.Count; $i++) { if (-not $list[$i].Mine) { $nums += ($i + 1) } }
+        return $nums
+    }
+    return @(Parse-Selection $txt $list.Count)
 }
 
 # ============================================================
