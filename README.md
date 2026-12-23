@@ -90,7 +90,7 @@ The PC report also checks:
 - **Game readiness**: Secure Boot and TPM (needed by some anti-cheats), Memory Integrity, missing page file
 - **Laptop battery wear**
 - **Crashes**: blue screens, hard freezes and hardware errors in the last 30 days
-- **Damage from other tools**: Windows Update, Defender or UAC turned off
+- **Damage from other tools**: Windows Update, Defender, UAC or essential services turned off
 - **Tweaks Windows changed back** after an update
 
 ### 6. PC check-up (option 9)
@@ -102,7 +102,7 @@ The PC report also checks:
 
 ### 7. Safety
 - **Preview mode** (`Preview-LerxnaOptimizer.bat`, `-Preview`, or option 8 in the menu): see every change before it happens
-- **Every tweak can be undone on its own**. Before changing anything, the old value of every registry setting, service, scheduled task and power setting is saved. The Undo menu lists each tweak you applied, so you can undo all of them, pick some, or preview what undoing would do. The only things that can't be undone automatically (uninstalled apps, OneDrive) are labelled clearly.
+- **Every tweak can be undone on its own**. Before changing anything, the old value of every registry setting, service, scheduled task and power setting is saved. The Undo menu lists each tweak you applied, so you can undo all of them, pick some, or preview what undoing would do. The only things that can't be undone automatically (uninstalled apps, OneDrive, removing Windows.old, app updates) are labelled clearly.
 - Offers to create a **System Restore point** before anything changes
 - Everything is logged to `C:\ProgramData\LerxnaOptimizer\`
 

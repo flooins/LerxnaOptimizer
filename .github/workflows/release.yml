@@ -2,8 +2,8 @@ name: Release
 
 # Build a single zip with everything in it and publish it as a GitHub Release.
 # Two ways to start it:
-#  - push a version tag, e.g. v2.1
-#  - Actions tab > Release > Run workflow, and type the version (e.g. v2.1);
+#  - push a version tag, e.g. v2.2
+#  - Actions tab > Release > Run workflow, and type the version (e.g. v2.2);
 #    the tag is then created on the latest commit automatically
 on:
   push:
@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version to release, for example v2.1'
+        description: 'Version to release, for example v2.2'
         required: true
 
 permissions:

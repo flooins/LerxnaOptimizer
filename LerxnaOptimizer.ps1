@@ -5575,7 +5575,7 @@ function Show-SpaceReport {
     }
     Write-Host ""
     Info "Program sizes are what each installer reports; games can show up both as a program and in their game library."
-    if (Test-WindowsOldExists) { Info "Lerxna can remove Windows.old for you: choose 'Remove Windows.old' in the menu." }
+    if (Test-WindowsOldExists) { Info "Lerxna can remove Windows.old for you: main menu option 9 (PC check-up) > 3." }
 }
 
 # Removes the previous Windows version (Windows.old) with Disk Cleanup
@@ -5888,7 +5888,9 @@ function Get-RepairState {
             $st.DisabledServiceNames += $svc.N
         }
     } catch { Write-Log "REPAIR service check failed: $($_.Exception.Message)" }
-    $st.Services = [bool]($st.DisabledServiceNames.Count -gt 0)
+    # Windows Server ships with some of these (e.g. Audio) disabled on purpose,
+    # so there it isn't damage done by another tool: don't offer the fix
+    $st.Services = [bool]($st.DisabledServiceNames.Count -gt 0 -and -not ($Script:Sys -and $Script:Sys.IsServer))
 
     return $st
 }
@@ -6049,13 +6051,23 @@ function Test-RepairCategory {
 
     # ---- round trip: fake a broken Windows Update, fix it, undo the fix ----
     $title   = 'Turn Windows Update back on'
+    $aside   = "$($Script:JournalFile).before-repairtest"
+    # Start with an empty journal so an earlier real fix isn't mixed into this test.
+    # If the real journal can't be moved aside (e.g. locked), skip the round trip:
+    # it would otherwise write to the real journal and then delete it.
+    $hadJournal = Test-Path -LiteralPath $Script:JournalFile
+    $moved      = $false
+    if ($hadJournal) {
+        try { Move-Item -LiteralPath $Script:JournalFile -Destination $aside -Force -ErrorAction Stop; $moved = $true }
+        catch {
+            Write-TestResult $false "Repair round trip: skipped: couldn't move the journal aside ($($_.Exception.Message))"
+            return [int]($fails + 1)
+        }
+    }
     $orig    = Get-RegState $Script:RepairAUKey 'NoAutoUpdate'
     $created = if ($orig.KeyExists) { $null } else { Get-MissingKeyRoot $Script:RepairAUKey }
-    $aside   = "$($Script:JournalFile).before-repairtest"
     $wasPreview = $Script:Preview
     $Script:Preview = $false
-    # Start with an empty journal so an earlier real fix isn't mixed into this test
-    if (Test-Path -LiteralPath $Script:JournalFile) { Move-Item -LiteralPath $Script:JournalFile -Destination $aside -Force }
     try {
         Write-RegData $Script:RepairAUKey 'NoAutoUpdate' 1 'DWord'
         Initialize-Tweaks | Out-Null
@@ -6100,8 +6112,11 @@ function Test-RepairCategory {
             Write-TestResult $false "Repair round trip: couldn't restore NoAutoUpdate: $($_.Exception.Message)"
             $fails++
         }
-        Remove-Item -LiteralPath $Script:JournalFile -Force -ErrorAction SilentlyContinue
-        if (Test-Path -LiteralPath $aside) { Move-Item -LiteralPath $aside -Destination $Script:JournalFile -Force }
+        # Only touch the journal if the real one is safely aside (or there wasn't one)
+        if ($moved -or -not $hadJournal) {
+            Remove-Item -LiteralPath $Script:JournalFile -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $aside) { Move-Item -LiteralPath $aside -Destination $Script:JournalFile -Force }
+        }
         $Script:Preview = $wasPreview
         try { Initialize-Tweaks | Out-Null } catch {}
     }
@@ -6214,12 +6229,23 @@ function Invoke-SelfTest {
         if ((Test-Path -LiteralPath $Script:JournalFile) -ne $journalBefore) { throw 'the undo journal was written during preview' }
     }
 
+    $journalAside = $true
     if ($RoundTrip) {
         Write-Host ""
         Write-Host "== Round trip: apply every tweak, undo it, verify ==" -ForegroundColor White
-        # Start with an empty journal so only this test's changes are in it
-        if (Test-Path -LiteralPath $Script:JournalFile) { Move-Item -LiteralPath $Script:JournalFile -Destination "$($Script:JournalFile).before-selftest" -Force }
-
+        # Start with an empty journal so only this test's changes are in it.
+        # If the real journal can't be moved aside, skip: the round trip would
+        # undo the user's real changes and empty their journal.
+        if (Test-Path -LiteralPath $Script:JournalFile) {
+            try { Move-Item -LiteralPath $Script:JournalFile -Destination "$($Script:JournalFile).before-selftest" -Force -ErrorAction Stop }
+            catch {
+                $journalAside = $false
+                Write-TestResult $false "Round trip: skipped: couldn't move the undo journal aside ($($_.Exception.Message))"
+                $failures++
+            }
+        }
+    }
+    if ($RoundTrip -and $journalAside) {
         # Count only what happens during this apply loop
         $Script:Failed.Clear()
         $Script:Skipped.Clear()
@@ -6376,9 +6402,9 @@ while ($running) {
     Write-Host "   [5] Undo / restore"
     Write-Host "   [6] Create a restore point"
     Write-Host "   [7] Show my PC scan again"
-    Write-Host "   [9] PC check-up (crashes, disk space, app updates, before/after)"
     if ($Script:Preview) { Write-Host "   [8] Preview mode: ON  (nothing is being changed - pick 8 to turn it off)" -ForegroundColor Cyan }
     else                 { Write-Host "   [8] Preview mode: OFF (turn on to see what would change without changing anything)" }
+    Write-Host "   [9] PC check-up (crashes, disk space, app updates, before/after)"
     Write-Host "   [0] Finish & exit"
     $choice = Read-Choice "Choose [0-9]:" @('0', '1', '2', '3', '4', '5', '6', '7', '8', '9')
 
