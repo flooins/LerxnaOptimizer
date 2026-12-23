@@ -617,33 +617,88 @@ function Get-ActivePowerScheme {
     return $null
 }
 
+# Built-in Balanced plan: always present and can't be deleted
+$Script:BalancedScheme = '381b4222-f694-41f0-9685-ff5bb260df2e'
+
+# Is this power plan GUID in "powercfg /list"?
+function Test-PowerSchemeListed {
+    param([string]$Guid)
+    if (-not $Guid) { return $false }
+    $list = (powercfg /list 2>$null) -join "`n"
+    return [bool]($list -match [regex]::Escape($Guid))
+}
+
+# Finds the existing plan Set-PowerScheme should switch to, or $null if a copy has to be made.
+# By GUID only: 1) the built-in plan, 2) our own copy (fixed GUID, same on every language).
+# 3) Last resort: a copy made by an older version (random GUID) whose name is exactly $Label.
+#    That only ever matched on English Windows, so it can't create duplicates; it just
+#    stops older English installs from getting a second copy.
+function Resolve-PowerSchemeTarget {
+    param([string]$Guid, [string]$Label, [string]$OwnGuid)
+    $lines = @(powercfg /list 2>$null)
+    $text = $lines -join "`n"
+    if ($text -match [regex]::Escape($Guid)) { return $Guid }
+    if ($OwnGuid -and ($text -match [regex]::Escape($OwnGuid))) { return $OwnGuid }
+    $byName = '\(\s*' + [regex]::Escape($Label) + '\s*\)'
+    foreach ($line in $lines) {
+        if (([string]$line -match $byName) -and ([string]$line -match "($Script:GuidPattern)")) { return $Matches[1] }
+    }
+    return $null
+}
+
+# Switches to the plan $Guid. If Windows hides it (e.g. Ultimate Performance), a copy is
+# made under the fixed GUID $OwnGuid; Undo deletes that copy again.
 function Set-PowerScheme {
-    param([string]$Guid, [string]$Label)
+    param([string]$Guid, [string]$Label, [string]$OwnGuid)
     $current = Get-ActivePowerScheme
+    $target = Resolve-PowerSchemeTarget $Guid $Label $OwnGuid
+    $already = $false
+    if ($current) {
+        $already = ($current.Guid -eq $Guid) -or ($OwnGuid -and $current.Guid -eq $OwnGuid) -or ($target -and $current.Guid -eq $target)
+    }
     if ($Script:Preview) {
         $nowName = if ($current) { $current.Name } else { 'unknown' }
-        Add-PreviewLine 'would set' "power plan = $Label   (now: $nowName)"
+        if ($already)          { Add-PreviewLine 'no change'    "power plan is already $Label" }
+        elseif (-not $target)  { Add-PreviewLine 'would create' "$Label plan and switch to it   (now: $nowName)" }
+        else                   { Add-PreviewLine 'would set'    "power plan = $Label   (now: $nowName)" }
         return $true
     }
-    $list = (powercfg /list) -join "`n"
-    $target = $null
-    if ($list -match [regex]::Escape($Guid)) {
-        $target = $Guid
-    } else {
-        foreach ($line in ($list -split "`n")) {
-            if ($line -match [regex]::Escape($Label) -and $line -match "($Script:GuidPattern)") { $target = $Matches[1]; break }
+    if ($already) { return $true }
+
+    $created = $false
+    if (-not $target) {
+        if ($OwnGuid) {
+            # Documented: powercfg /duplicatescheme SCHEME_GUID [DESTINATION_GUID]
+            powercfg /duplicatescheme $Guid $OwnGuid 2>$null | Out-Null
+            $code = $LASTEXITCODE
+            # The list is the ground truth: if the copy is there it must be journaled (and undone)
+            if (Test-PowerSchemeListed $OwnGuid) {
+                $target = $OwnGuid
+                if ($code -ne 0) { Write-Log "POWER duplicatescheme $Guid exited with $code but the copy exists" }
+            } else {
+                Write-Log "POWER could not create the $Label plan (powercfg exited with $code)"
+            }
+        } else {
+            $out = (powercfg /duplicatescheme $Guid 2>$null) -join ' '
+            if ($LASTEXITCODE -eq 0 -and $out -match "($Script:GuidPattern)") { $target = $Matches[1] }
+            else { Write-Log "POWER could not create the $Label plan (powercfg exited with $LASTEXITCODE)" }
         }
-        if (-not $target) {
-            $out = (powercfg /duplicatescheme $Guid 2>&1) -join ' '
-            if ($out -match "($Script:GuidPattern)") { $target = $Matches[1] }
-        }
+        if (-not $target) { return $false }
+        $created = $true
     }
-    if (-not $target) { return $false }
-    if ($current -and $current.Guid -eq $target) { return $true }
+
     powercfg /setactive $target | Out-Null
-    if ($LASTEXITCODE -ne 0) { return $false }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Log "POWER could not switch to $Label ($target), powercfg exited with $LASTEXITCODE"
+        # Don't leave a copy behind that nothing will ever undo
+        if ($created) { powercfg /delete $target 2>$null | Out-Null }
+        return $false
+    }
+    # Journal order matters: Undo goes newest first, so the old plan is re-activated
+    # BEFORE the copy is deleted (Windows won't delete the active plan).
+    if ($created) { Save-JournalChange @{ Kind = 'PowerSchemeCreated'; Guid = $target; Name = $Label } }
     if ($current) { Save-JournalChange @{ Kind = 'Power'; OldScheme = $current.Guid; OldName = $current.Name } }
-    Write-Log "POWER plan -> $Label (was: $(if ($current) { $current.Name }))"
+    Write-Log "POWER plan -> $Label $target$(if ($created) { ' (created)' }) (was: $(if ($current) { $current.Name }))"
     return $true
 }
 
@@ -680,7 +735,14 @@ function Set-PowerTimeoutAC {
     }
     if ($same) { return }
     powercfg /setacvalueindex $scheme.Guid SUB_SLEEP $Setting $Seconds | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        $Script:ChangeErrors++
+        Write-Log "POWER FAILED $Setting AC = $Seconds : powercfg exited with $LASTEXITCODE"
+        return
+    }
+    # Re-applying the active plan makes the new value take effect now
     powercfg /setactive $scheme.Guid | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-Log "POWER $Setting AC was saved but re-applying the plan exited with $LASTEXITCODE" }
     if ($null -ne $old) { Save-JournalChange @{ Kind = 'PowerValue'; Scheme = $scheme.Guid; Sub = 'SUB_SLEEP'; Setting = $Setting; OldAC = $old } }
     Write-Log "POWER $Setting AC = $Seconds (was: $old)"
 }
@@ -702,6 +764,11 @@ function Set-Hibernation {
     }
     if ($was -eq $On) { return }
     powercfg /h $word | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        $Script:ChangeErrors++
+        Write-Log "POWER FAILED hibernation $word : powercfg exited with $LASTEXITCODE"
+        return
+    }
     Save-JournalChange @{ Kind = 'Hibernate'; WasOn = $was }
     Write-Log "POWER hibernation $word"
 }
@@ -784,6 +851,7 @@ function Get-ChangeId {
         'Service'    { return ("Service|{0}" -f $Change.Name).ToLower() }
         'Task'       { return ("Task|{0}{1}" -f $Change.TaskPath, $Change.TaskName).ToLower() }
         'Power'      { return 'Power|scheme' }
+        'PowerSchemeCreated' { return ("PowerSchemeCreated|{0}" -f $Change.Guid).ToLower() }
         'PowerValue' { return ("PowerValue|{0}|{1}" -f $Change.Scheme, $Change.Setting).ToLower() }
         'Hibernate'  { return 'Hibernate' }
         default      { return ("Note|{0}" -f $Change.Text) }
@@ -818,6 +886,7 @@ function Get-ChangeDescription {
         }
         'Task'       { return "re-enable scheduled task $($Change.TaskPath)$($Change.TaskName)" }
         'Power'      { return "switch the power plan back to $($Change.OldName)" }
+        'PowerSchemeCreated' { return "delete the '$($Change.Name)' power plan this created" }
         'PowerValue' { return "set $($Change.Setting) (plugged in) back to $(Format-Timeout $Change.OldAC)" }
         'Hibernate'  { return "turn hibernation back $(if ($Change.WasOn) { 'on' } else { 'off' })" }
         default      { return [string]$Change.Text }
@@ -837,13 +906,38 @@ function Undo-Change {
         }
         'Service'    { Restore-ServiceState $Change }
         'Task'       { Enable-ScheduledTask -TaskPath $Change.TaskPath -TaskName $Change.TaskName -ErrorAction Stop | Out-Null }
-        'Power'      { powercfg /setactive $Change.OldScheme | Out-Null }
-        'PowerValue' {
-            powercfg /setacvalueindex $Change.Scheme $Change.Sub $Change.Setting $Change.OldAC | Out-Null
-            $cur = Get-ActivePowerScheme
-            if ($cur) { powercfg /setactive $cur.Guid | Out-Null }
+        'Power' {
+            powercfg /setactive $Change.OldScheme | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "powercfg exited with $LASTEXITCODE" }
         }
-        'Hibernate'  { powercfg /h $(if ($Change.WasOn) { 'on' } else { 'off' }) | Out-Null }
+        'PowerSchemeCreated' {
+            # Already gone (deleted by hand, or never kept): nothing to do
+            if (-not (Test-PowerSchemeListed $Change.Guid)) { return }
+            # Normally the old plan was re-activated just before this. If the copy is still
+            # active anyway (tweaks undone out of order), Windows won't delete it: go to Balanced.
+            $cur = Get-ActivePowerScheme
+            if ($cur -and $cur.Guid -eq $Change.Guid) {
+                powercfg /setactive $Script:BalancedScheme | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "powercfg exited with $LASTEXITCODE" }
+            }
+            powercfg /delete $Change.Guid | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "powercfg exited with $LASTEXITCODE" }
+        }
+        'PowerValue' {
+            # The plan this value belonged to was deleted (a copy this app made): nothing to restore
+            if (-not (Test-PowerSchemeListed $Change.Scheme)) { return }
+            powercfg /setacvalueindex $Change.Scheme $Change.Sub $Change.Setting $Change.OldAC | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "powercfg exited with $LASTEXITCODE" }
+            $cur = Get-ActivePowerScheme
+            if ($cur) {
+                powercfg /setactive $cur.Guid | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "powercfg exited with $LASTEXITCODE" }
+            }
+        }
+        'Hibernate'  {
+            powercfg /h $(if ($Change.WasOn) { 'on' } else { 'off' }) | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "powercfg exited with $LASTEXITCODE" }
+        }
     }
 }
 
@@ -895,7 +989,11 @@ function Test-ChangeRestored {
             return ($null -ne $t -and $t.State -ne 'Disabled')
         }
         'Power'      { $cur = Get-ActivePowerScheme; return ($null -ne $cur -and $cur.Guid -eq $Change.OldScheme) }
-        'PowerValue' { return ((Get-PowerValueAC $Change.Scheme $Change.Sub $Change.Setting) -eq [int64]$Change.OldAC) }
+        'PowerSchemeCreated' { return (-not (Test-PowerSchemeListed $Change.Guid)) }
+        'PowerValue' {
+            if (-not (Test-PowerSchemeListed $Change.Scheme)) { return $true }   # its plan was a copy that got deleted
+            return ((Get-PowerValueAC $Change.Scheme $Change.Sub $Change.Setting) -eq [int64]$Change.OldAC)
+        }
         'Hibernate'  { return ((Get-HibernateOn) -eq [bool]$Change.WasOn) }
         default      { return $true }
     }
@@ -1612,8 +1710,9 @@ function Initialize-Tweaks {
            Q = 'Switch to the High Performance power plan?'
            Note = "Keeps the CPU ready at full speed and stops sleep while plugged in.$laptopWarn"
            Action = {
-               if (-not (Set-PowerScheme '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c' 'High performance')) {
-                   throw "High Performance isn't available on this PC (common on laptops with Modern Standby)."
+               # Fixed GUID for our own copy, used only when Windows hides the built-in plan
+               if (-not (Set-PowerScheme '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c' 'High performance' 'd7fb36bc-a923-4503-a669-8182bbddf453')) {
+                   throw (New-Object System.NotSupportedException "High Performance isn't available on this PC (common on laptops with Modern Standby).")
                }
                Set-PowerTimeoutAC 'STANDBYIDLE' 'Sleep after' 0
                Set-PowerTimeoutAC 'HIBERNATEIDLE' 'Hibernate after' 0
@@ -1623,8 +1722,9 @@ function Initialize-Tweaks {
            Q = 'Use the Ultimate Performance plan instead? (desktops only)'
            Note = "A step above High Performance - removes tiny power-saving delays.`nUses a bit more power at idle."
            Action = {
-               if (-not (Set-PowerScheme 'e9a42b02-d5df-448d-aa00-03f14749eb61' 'Ultimate Performance')) {
-                   throw "Ultimate Performance isn't available on this edition of Windows."
+               # Windows hides Ultimate Performance; our copy of it gets this fixed GUID
+               if (-not (Set-PowerScheme 'e9a42b02-d5df-448d-aa00-03f14749eb61' 'Ultimate Performance' 'bf570316-d480-4f37-906e-fd5887f881c6')) {
+                   throw (New-Object System.NotSupportedException "Ultimate Performance isn't available on this edition of Windows.")
                }
                Set-PowerTimeoutAC 'STANDBYIDLE' 'Sleep after' 0
            } }
@@ -2014,8 +2114,14 @@ function Invoke-Tweak {
             & $T.Action | Out-Null
             $Script:Previewed.Add($T.Title)
         } catch {
-            Warn "$($T.Title): $($_.Exception.Message)"
-            $Script:Failed.Add($T.Title)
+            if ($_.Exception -is [System.NotSupportedException]) {
+                Info "$($T.Title): $($_.Exception.Message)"
+                Write-Log "SKIP (not available): $($T.Title): $($_.Exception.Message)"
+                $Script:Skipped.Add($T.Title)
+            } else {
+                Warn "$($T.Title): $($_.Exception.Message)"
+                $Script:Failed.Add($T.Title)
+            }
         }
         return
     }
@@ -2038,8 +2144,15 @@ function Invoke-Tweak {
         if ($T.Explorer) { $Script:NeedsExplorerRestart = $true }
         if ($T.Reboot)   { $Script:NeedsReboot = $true }
     } catch {
-        Warn "$($T.Title) failed: $($_.Exception.Message)"
-        $Script:Failed.Add($T.Title)
+        # "Not available on this PC" is not an error: skip it quietly
+        if ($_.Exception -is [System.NotSupportedException]) {
+            Info "$($T.Title): $($_.Exception.Message)"
+            Write-Log "SKIP (not available): $($T.Title): $($_.Exception.Message)"
+            $Script:Skipped.Add($T.Title)
+        } else {
+            Warn "$($T.Title) failed: $($_.Exception.Message)"
+            $Script:Failed.Add($T.Title)
+        }
     } finally {
         $Script:CurrentRecord = $null
     }
@@ -3206,8 +3319,29 @@ function Invoke-SelfTest {
         # Start with an empty journal so only this test's changes are in it
         if (Test-Path -LiteralPath $Script:JournalFile) { Move-Item -LiteralPath $Script:JournalFile -Destination "$($Script:JournalFile).before-selftest" -Force }
 
+        # Count only what happens during this apply loop
+        $Script:Failed.Clear()
+        $Script:Skipped.Clear()
+        $Script:ChangeErrors = 0
         foreach ($t in @($visible | Where-Object { -not $_.Interactive -and -not $_.NoRoundTrip })) {
             Invoke-Tweak $t
+        }
+        # Tweaks that threw, and engine writes Windows refused, used to be invisible here
+        $failures += & $step 'No tweak failed to apply' {
+            if ($Script:Failed.Count) { throw ($Script:Failed -join ', ') }
+        }
+        $failures += & $step 'No setting was blocked' {
+            if ($Script:ChangeErrors -gt 0) {
+                # The engine logs every blocked write as "... FAILED ..."; show them here too
+                foreach ($line in @(Get-Content -LiteralPath $Script:LogFile -ErrorAction SilentlyContinue | Where-Object { $_ -match ' FAILED ' })) {
+                    Write-Host "         $line" -ForegroundColor Yellow
+                }
+                throw "$($Script:ChangeErrors) setting(s) could not be changed - see the log: $Script:LogFile"
+            }
+        }
+        # "Not available on this PC" is fine (e.g. a power plan this edition hides) - just report it
+        if ($Script:Skipped.Count) {
+            Write-Host "         skipped as not available on this machine: $($Script:Skipped -join ', ')" -ForegroundColor DarkGray
         }
         $journal = @(Get-TweakJournal)
         $changeCount = (@($journal | ForEach-Object { @($_.Changes | Where-Object { $_ }) }) | Measure-Object).Count

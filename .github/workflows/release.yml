@@ -41,6 +41,12 @@ jobs:
           .\LerxnaOptimizer.ps1 -SelfTest
           exit $LASTEXITCODE
 
+      - name: Apply every tweak, undo, verify
+        shell: powershell
+        run: |
+          .\LerxnaOptimizer.ps1 -SelfTest -RoundTrip
+          exit $LASTEXITCODE
+
       - name: Sign the script (only if a code signing certificate is configured)
         if: env.HAS_CERT == 'true'
         shell: powershell
