@@ -5047,6 +5047,286 @@ function Test-TweakDrift {
 }
 
 # ============================================================
+# APP UPDATES (winget)
+# Lists the apps winget can update and updates the ones you pick.
+# Only offered when winget (Microsoft "App Installer") is on the PC.
+# App updates can't be undone automatically, so they are journaled
+# as notes (the Undo menu shows them as "part of it is permanent").
+# ============================================================
+$Script:WingetSupportsNoInteractivity = $false
+$Script:WingetListExit = $null
+$Script:WingetLastExit = $null
+
+# Full path of winget.exe, or $null. When running elevated winget is
+# sometimes not on PATH, so the App Installer package folder is tried too.
+function Get-WingetExe {
+    $cmd = $null
+    try { $cmd = Get-Command winget.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 } catch {}
+    if ($cmd) {
+        $src = [string]$cmd.Source
+        if (-not $src) { $src = [string]$cmd.Path }
+        if ($src) { return $src }
+    }
+    $patterns = @(
+        "$env:ProgramFiles\WindowsApps\Microsoft.DesktopAppInstaller_*_x64__8wekyb3d8bbwe\winget.exe"
+        "$env:ProgramFiles\WindowsApps\Microsoft.DesktopAppInstaller_*_*__8wekyb3d8bbwe\winget.exe"
+    )
+    foreach ($pattern in $patterns) {
+        $found = $null
+        try {
+            $found = @(Get-ChildItem -Path $pattern -ErrorAction SilentlyContinue | Sort-Object FullName) | Select-Object -Last 1
+        } catch {}
+        if ($found -and $found.FullName) { return [string]$found.FullName }
+    }
+    return $null
+}
+
+# winget's version as [version] (major.minor), or $null. Also works out
+# whether --disable-interactivity can be used (winget 1.4 and newer).
+function Get-WingetVersion {
+    param([string]$Exe)
+    $Script:WingetSupportsNoInteractivity = $false
+    if (-not $Exe) { return $null }
+    $ver = $null
+    try {
+        $text = (@(& $Exe --version 2>$null) | ForEach-Object { [string]$_ }) -join ' '
+        if ($text -match 'v?(\d+)\.(\d+)') { $ver = [version]("{0}.{1}" -f $Matches[1], $Matches[2]) }
+    } catch { $ver = $null }
+    if ($ver -and $ver -ge [version]'1.4') { $Script:WingetSupportsNoInteractivity = $true }
+    return $ver
+}
+
+# Turns the text table printed by "winget upgrade" into objects
+# (Name, Id, Version, Available). Column positions come from the header
+# line above the dashes, so it works with translated headers too.
+function ConvertFrom-WingetTable {
+    param([string[]]$Lines)
+    $rows = New-Object System.Collections.Generic.List[object]
+    if (-not $Lines) { return $rows.ToArray() }
+
+    # Progress spinners are redrawn with carriage returns / backspaces: keep only what was written last
+    $clean = New-Object System.Collections.Generic.List[string]
+    foreach ($raw in $Lines) {
+        $l = [string]$raw
+        $cr = $l.LastIndexOf([char]13)
+        if ($cr -ge 0) { $l = $l.Substring($cr + 1) }
+        $bs = $l.LastIndexOf([char]8)
+        if ($bs -ge 0) { $l = $l.Substring($bs + 1) }
+        $l = $l -replace "$([char]27)\[[0-9;?]*[A-Za-z]", ''
+        $clean.Add($l.TrimEnd())
+    }
+
+    $dash = -1
+    for ($i = 1; $i -lt $clean.Count; $i++) {
+        if ($clean[$i] -match '^-{10,}') { $dash = $i; break }
+    }
+    if ($dash -lt 1) { return $rows.ToArray() }
+    $header = $clean[$dash - 1]
+    if (-not $header.Trim()) { return $rows.ToArray() }
+
+    # A column starts at 0 and wherever a non-space character follows a space
+    $starts = New-Object System.Collections.Generic.List[int]
+    $starts.Add(0)
+    for ($i = 1; $i -lt $header.Length; $i++) {
+        if ($header[$i] -ne ' ' -and $header[$i - 1] -eq ' ') { $starts.Add($i) }
+    }
+    if ($starts.Count -lt 4) { return $rows.ToArray() }
+
+    for ($r = $dash + 1; $r -lt $clean.Count; $r++) {
+        $line = $clean[$r]
+        if (-not $line.Trim()) { break }                              # blank line = end of the table
+        if ($line -match '^\d+ (upgrades?|package)') { break }        # "3 upgrades available."
+        if ($line.Length -le $starts[1]) { break }                    # a sentence, not a table row
+        $vals = @()
+        for ($c = 0; $c -lt 4; $c++) {
+            $s = $starts[$c]
+            if ($s -ge $line.Length) { $vals += ''; continue }
+            $e = $line.Length
+            if ($c + 1 -lt $starts.Count -and $starts[$c + 1] -lt $line.Length) { $e = $starts[$c + 1] }
+            $vals += $line.Substring($s, $e - $s).Trim()
+        }
+        # Ids never contain spaces - anything else is not a package row
+        if (-not $vals[1] -or $vals[1] -match '\s') { continue }
+        $rows.Add([pscustomobject]@{ Name = $vals[0]; Id = $vals[1]; Version = $vals[2]; Available = $vals[3] })
+    }
+    return $rows.ToArray()
+}
+
+# Asks winget which installed apps have an update. Needs internet.
+function Get-WingetUpgrades {
+    param([string]$Exe)
+    $Script:WingetListExit = $null
+    if (-not $Exe) { return @() }
+    $wgArgs = @('upgrade', '--accept-source-agreements')
+    if ($Script:WingetSupportsNoInteractivity) { $wgArgs += '--disable-interactivity' }
+    $oldEnc = $null
+    try {
+        $oldEnc = [Console]::OutputEncoding
+        [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+    } catch {}
+    $lines = @()
+    try {
+        $lines = @(& $Exe @wgArgs 2>$null | ForEach-Object { [string]$_ })
+        $Script:WingetListExit = $LASTEXITCODE
+    } catch {
+        Write-Log "winget upgrade list failed: $($_.Exception.Message)"
+    } finally {
+        if ($oldEnc) { try { [Console]::OutputEncoding = $oldEnc } catch {} }
+    }
+    return @(ConvertFrom-WingetTable -Lines $lines)
+}
+
+# PC check-up menu: "Update my apps (winget)"
+function Invoke-AppUpdates {
+    Section "Update your apps (winget)"
+    $wgExe = Get-WingetExe
+    if (-not $wgExe) {
+        Info "winget isn't available on this PC (install 'App Installer' from the Microsoft Store)"
+        return
+    }
+    Get-WingetVersion $wgExe | Out-Null
+    if ($Script:Preview) {
+        $Script:PreviewLog.Add("")
+        $Script:PreviewLog.Add("== App updates (winget) ==")
+    }
+
+    Info "Checking for app updates (needs internet)..."
+    $apps = @(Get-WingetUpgrades $wgExe)
+    if ($apps.Count -eq 0) {
+        if ($null -ne $Script:WingetListExit -and $Script:WingetListExit -ne 0) {
+            Done "No app updates found."
+            Info "If you're not connected to the internet, connect and try again."
+        } else {
+            Done "All your apps are up to date."
+        }
+        if ($Script:Preview) { Save-PreviewReport }
+        return
+    }
+
+    Write-Host ""
+    Write-Host "   $($apps.Count) app update(s) available:" -ForegroundColor White
+    for ($i = 0; $i -lt $apps.Count; $i++) {
+        $a = $apps[$i]
+        Write-Host ("   {0,3}. {1}  {2} -> {3}" -f ($i + 1), $a.Name, $a.Version, $a.Available)
+    }
+
+    $choice = Read-Choice '[A] update all, [N] pick numbers, [0] skip:' @('A', 'N', '0')
+    $selected = @()
+    if ($choice -eq 'A') {
+        $selected = @($apps)
+    } elseif ($choice -eq 'N') {
+        Write-Host "  Numbers to update (e.g. 1,3,5-7): " -ForegroundColor White -NoNewline
+        $nums = @(Parse-Selection ([string](Read-Host)) $apps.Count)
+        foreach ($n in $nums) { $selected += $apps[$n - 1] }
+    }
+    if ($selected.Count -eq 0) {
+        Skip "App updates"
+        if ($Script:Preview) { Save-PreviewReport }
+        return
+    }
+
+    Warn "Close the apps you're updating. Some installers restart the app."
+    $okCount = 0
+    Start-TweakRecord 'App updates (winget)' $false
+    try {
+        foreach ($wgApp in $selected) {
+            $wgArgs = @('upgrade', '--id', $wgApp.Id, '--exact', '--silent', '--accept-package-agreements', '--accept-source-agreements')
+            if ($Script:WingetSupportsNoInteractivity) { $wgArgs += '--disable-interactivity' }
+            $desc = "Update $($wgApp.Name) ($($wgApp.Version) -> $($wgApp.Available)) with winget - app updates can't be undone automatically"
+            $Script:WingetLastExit = $null
+            if (-not $Script:Preview) { Pink "     Updating $($wgApp.Name)..." }
+            try {
+                Invoke-Step $desc {
+                    & $wgExe @wgArgs | Out-Host
+                    $Script:WingetLastExit = $LASTEXITCODE
+                }
+            } catch {
+                Write-Log "winget upgrade $($wgApp.Id) failed: $($_.Exception.Message)"
+            }
+            if ($Script:Preview) { continue }
+            if ($Script:WingetLastExit -eq 0) {
+                $okCount++
+                Done "Updated $($wgApp.Name) to $($wgApp.Available)"
+            } else {
+                Write-Log "winget upgrade $($wgApp.Id) exit code $($Script:WingetLastExit)"
+                Warn "couldn't update $($wgApp.Name) - update it from inside the app (some apps refuse to update as administrator)"
+                $Script:Failed.Add("App update: $($wgApp.Name)")
+            }
+        }
+    } finally {
+        $Script:CurrentRecord = $null
+    }
+
+    if ($Script:Preview) { Save-PreviewReport; return }
+    if ($okCount -gt 0) { $Script:Applied.Add("Updated $okCount app(s) with winget") }
+    Write-Host ""
+    Done "App updates finished: $okCount of $($selected.Count) updated."
+}
+
+# Unit test for the winget table parser (never runs "winget upgrade")
+function Test-AppUpdates {
+    $fails = 0
+    $ell = [string][char]0x2026
+    $fmt = '{0,-48}{1,-32}{2,-16}{3,-16}{4}'
+    $sample = @(
+        '   - \ '
+        ("   - `r" + ($fmt -f 'Name', 'Id', 'Version', 'Available', 'Source'))
+        ('-' * 118)
+        ($fmt -f 'Mozilla Firefox (x64 en-US)', 'Mozilla.Firefox', '120.0', '121.0.1', 'winget')
+        ($fmt -f ("Microsoft Visual C++ 2015-2022 Redistributabl" + $ell), 'Microsoft.VCRedist.2015+.x64', '14.38.33135.0', '14.40.33810.0', 'winget')
+        ($fmt -f '7-Zip 23.01 (x64)', '7zip.7zip', '23.01', '24.08', 'winget')
+        '3 upgrades available.'
+        ''
+        'The following packages have an upgrade available, but require explicit targeting for upgrade:'
+        ($fmt -f 'Name', 'Id', 'Version', 'Available', 'Source')
+        ('-' * 118)
+        ($fmt -f 'Pinned App', 'Some.PinnedApp', '1.0', '2.0', 'winget')
+    )
+    $rows = @()
+    $threw = $false
+    try { $rows = @(ConvertFrom-WingetTable -Lines $sample) } catch { $threw = $true }
+    $ok = (-not $threw) -and $rows.Count -eq 3
+    Write-TestResult $ok "App updates: winget table parsed into 3 rows (got $($rows.Count))"
+    if (-not $ok) { $fails++ }
+    if ($rows.Count -eq 3) {
+        $ok = ($rows[0].Id -eq 'Mozilla.Firefox' -and $rows[1].Id -eq 'Microsoft.VCRedist.2015+.x64' -and $rows[2].Id -eq '7zip.7zip')
+        Write-TestResult $ok "App updates: package Ids read correctly ($(($rows | ForEach-Object { $_.Id }) -join ', '))"
+        if (-not $ok) { $fails++ }
+        $ok = ($rows[0].Available -eq '121.0.1' -and $rows[1].Available -eq '14.40.33810.0' -and $rows[2].Available -eq '24.08')
+        Write-TestResult $ok "App updates: available versions read correctly ($(($rows | ForEach-Object { $_.Available }) -join ', '))"
+        if (-not $ok) { $fails++ }
+        $ok = ($rows[0].Version -eq '120.0' -and $rows[0].Name -eq 'Mozilla Firefox (x64 en-US)' -and $rows[1].Name.EndsWith($ell))
+        Write-TestResult $ok "App updates: names and installed versions read correctly (truncated name kept)"
+        if (-not $ok) { $fails++ }
+    }
+
+    # Output without a table (nothing to update / winget error) gives no rows
+    $none = @()
+    $threw = $false
+    try {
+        $none = @(ConvertFrom-WingetTable -Lines @('   - ', 'No installed package found matching input criteria.'))
+        $none += @(ConvertFrom-WingetTable -Lines @())
+    } catch { $threw = $true }
+    $ok = (-not $threw) -and $none.Count -eq 0
+    Write-TestResult $ok "App updates: output without a table gives no rows"
+    if (-not $ok) { $fails++ }
+
+    # Only check winget's version on the runner - never list or install updates in a test
+    $exe = $null
+    try { $exe = Get-WingetExe } catch {}
+    if ($exe) {
+        $ver = 'error'
+        try { $ver = Get-WingetVersion $exe } catch { $ver = 'error' }
+        $ok = ($null -eq $ver -or $ver -is [version])
+        Write-TestResult $ok "App updates: winget found ($exe), version $(if ($ver) { $ver } else { 'unknown' })"
+        if (-not $ok) { $fails++ }
+    } else {
+        Write-TestResult $true "App updates: winget not found on this PC (the menu option will say so)"
+    }
+    return [int]$fails
+}
+
+# ============================================================
 # SELF-TEST (run by GitHub Actions on a real Windows machine)
 #   -SelfTest              : scan + preview every tweak, change nothing
 #   -SelfTest -RoundTrip   : also APPLY every tweak, UNDO it, and check
@@ -5190,6 +5470,7 @@ function Invoke-SelfTest {
     $failures += [int](Test-PerfSnapshot)
     $failures += [int](Test-CrashReport)
     $failures += [int](Test-TweakDrift -RoundTrip:$RoundTrip)
+    $failures += [int](Test-AppUpdates)
 
     Write-Host ""
     if ($failures -eq 0) { Write-Host "SELF-TEST PASSED" -ForegroundColor Green; return 0 }
