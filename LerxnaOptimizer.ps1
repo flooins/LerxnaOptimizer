@@ -7073,29 +7073,41 @@ function Initialize-DisplayInfoType {
     }
 }
 
+# One raw Lerxna.DisplayModeInfo (or any object with the same fields: Monitor,
+# AdapterName, Adapter, StateFlags, CurW, CurH, CurHz, MaxHzAtCurRes, MaxW, MaxH)
+# as the display object the checks use. Pure; the self-test feeds it made-up displays.
+function ConvertFrom-DisplayModeInfo {
+    param($Info)
+    if ($null -eq $Info) { return $null }
+    $name = [string]$Info.Monitor
+    if (-not $name -or -not $name.Trim()) { $name = [string]$Info.AdapterName }
+    return [pscustomobject]@{
+        Name          = $name.Trim()
+        Adapter       = ([string]$Info.Adapter).Trim()
+        Primary       = [bool]([int]$Info.StateFlags -band 0x4)
+        CurW          = [int]$Info.CurW
+        CurH          = [int]$Info.CurH
+        CurHz         = [int]$Info.CurHz
+        MaxHzAtCurRes = [int]$Info.MaxHzAtCurRes
+        MaxW          = [int]$Info.MaxW
+        MaxH          = [int]$Info.MaxH
+        Fallback      = $false
+    }
+}
+
 # Every active display with its current mode and the best mode it offers.
 # Returns an array (maybe empty) of objects: Name, Adapter, Primary, CurW, CurH,
 # CurHz, MaxHzAtCurRes, MaxW, MaxH, Fallback. Never throws.
+# Plain "return $list.ToArray()" like the rest of the script, NOT "return , $list":
+# callers wrap the call in @(), and @() does not unroll a single array written
+# by "return ,", so @(Get-DisplayModes) would be one item holding the real array.
 function Get-DisplayModes {
     $out = New-Object System.Collections.Generic.List[object]
     try {
         if (Initialize-DisplayInfoType) {
             foreach ($d in @([Lerxna.DisplayInfo]::Query())) {
                 if (-not $d) { continue }
-                $name = [string]$d.Monitor
-                if (-not $name -or -not $name.Trim()) { $name = [string]$d.AdapterName }
-                $out.Add([pscustomobject]@{
-                    Name          = $name.Trim()
-                    Adapter       = ([string]$d.Adapter).Trim()
-                    Primary       = [bool]($d.StateFlags -band 0x4)
-                    CurW          = [int]$d.CurW
-                    CurH          = [int]$d.CurH
-                    CurHz         = [int]$d.CurHz
-                    MaxHzAtCurRes = [int]$d.MaxHzAtCurRes
-                    MaxW          = [int]$d.MaxW
-                    MaxH          = [int]$d.MaxH
-                    Fallback      = $false
-                }) | Out-Null
+                $out.Add((ConvertFrom-DisplayModeInfo $d)) | Out-Null
             }
         } else {
             # No user32 helper: report the current mode only, no "supports more" advice
@@ -7121,7 +7133,7 @@ function Get-DisplayModes {
     } catch {
         Write-Log "DISPLAY mode scan failed: $($_.Exception.Message)"
     }
-    return , $out.ToArray()
+    return $out.ToArray()
 }
 
 # Pure: turns one display mode object into one health result.
@@ -7171,23 +7183,36 @@ function Test-OnBattery {
 
 # Health check items ([pscustomobject]@{ Status; Text }) for every real display.
 # Skipped in Remote Desktop sessions and for virtual / remote display adapters.
+# -Modes / -OnBattery replace the real scan (self-test). Plain return, see Get-DisplayModes.
 function Get-DisplayHealthChecks {
+    param($Modes, $OnBattery)
     $items = New-Object System.Collections.Generic.List[object]
     try {
-        if ([string]$env:SESSIONNAME -like 'RDP*') { return , $items.ToArray() }
-        $modes = @(Get-DisplayModes)
-        if ($modes.Count -eq 0) { return , $items.ToArray() }
-        $onBattery = Test-OnBattery
-        foreach ($m in $modes) {
+        if ($PSBoundParameters.ContainsKey('Modes')) {
+            $list = @($Modes)
+        } else {
+            if ([string]$env:SESSIONNAME -like 'RDP*') { return $items.ToArray() }
+            $list = @(Get-DisplayModes)
+        }
+        if ($list.Count -eq 0) { return $items.ToArray() }
+        if ($PSBoundParameters.ContainsKey('OnBattery')) { $bat = [bool]$OnBattery } else { $bat = [bool](Test-OnBattery) }
+        foreach ($m in $list) {
             if (-not $m) { continue }
-            if ([string]$m.Name -match $Script:VirtualDisplayPattern -or [string]$m.Adapter -match $Script:VirtualDisplayPattern) { continue }
-            $r = Get-DisplayAdvice -Mode $m -OnBattery $onBattery
+            if (Test-DisplayVirtual $m) { continue }
+            $r = Get-DisplayAdvice -Mode $m -OnBattery $bat
             if ($r) { $items.Add($r) | Out-Null }
         }
     } catch {
         Write-Log "DISPLAY health check failed: $($_.Exception.Message)"
     }
-    return , $items.ToArray()
+    return $items.ToArray()
+}
+
+# True for a virtual / remote display (Hyper-V, RDP, Parsec...) - its refresh rate means nothing
+function Test-DisplayVirtual {
+    param($Mode)
+    if (-not $Mode) { return $false }
+    return [bool]([string]$Mode.Name -match $Script:VirtualDisplayPattern -or [string]$Mode.Adapter -match $Script:VirtualDisplayPattern)
 }
 
 # Self-test: advice rules on made-up displays, and the real scan never throws.
@@ -7224,22 +7249,100 @@ function Test-DisplayCheck {
     Write-TestResult $ok 'Display check: warning names current and supported refresh rate'
     if (-not $ok) { $fail++ }
 
+    # A health item must be ONE object with Status OK/INFO/WARN and a Text (not an array)
+    $isGood = {
+        param($x)
+        return [bool]($null -ne $x -and -not ($x -is [array]) -and @('OK', 'INFO', 'WARN') -contains [string]$x.Status -and [string]$x.Text)
+    }
+    # Type and properties of a bad item, so a failure on a real PC says what came back
+    $describe = {
+        param($x)
+        if ($null -eq $x) { return '$null' }
+        $t = $x.GetType().FullName
+        if ($x -is [array]) {
+            $inner = @($x | ForEach-Object { if ($null -eq $_) { '$null' } else { $_.GetType().FullName } }) -join ', '
+            return "$t with $($x.Count) element(s) [$inner]"
+        }
+        $props = @($x.PSObject.Properties | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join '; '
+        return "$t {$props}"
+    }
+
+    # The GitHub Windows VM's display, built the way the real scan builds it
+    # (a Lerxna.DisplayModeInfo turned into a display object by ConvertFrom-DisplayModeInfo)
+    $newRaw = {
+        param([string]$Adapter, [string]$Monitor, [int]$W, [int]$H, [int]$Hz, [int]$MaxHz, [int]$MW, [int]$MH)
+        $raw = $null
+        if (Initialize-DisplayInfoType) { try { $raw = New-Object Lerxna.DisplayModeInfo } catch { $raw = $null } }
+        if (-not $raw) {
+            $raw = [pscustomobject]@{ Adapter = ''; AdapterName = ''; Monitor = ''; StateFlags = 0; CurW = 0; CurH = 0
+                                      CurHz = 0; MaxHzAtCurRes = 0; MaxW = 0; MaxH = 0 }
+        }
+        $raw.Adapter = $Adapter; $raw.AdapterName = '\\.\DISPLAY1'; $raw.Monitor = $Monitor; $raw.StateFlags = 5
+        $raw.CurW = $W; $raw.CurH = $H; $raw.CurHz = $Hz; $raw.MaxHzAtCurRes = $MaxHz; $raw.MaxW = $MW; $raw.MaxH = $MH
+        return (ConvertFrom-DisplayModeInfo $raw)
+    }
+    try {
+        $ci = & $newRaw 'Microsoft Basic Display Adapter' 'Generic PnP Monitor' 1024 768 64 64 1920 1080
+        $r = Get-DisplayAdvice -Mode $ci -OnBattery $false
+        $ok = ((& $isGood $r) -and [string]$r.Status -eq 'INFO' -and [string]$r.Text -match '1024x768 but supports 1920x1080')
+        Write-TestResult $ok 'Display check: CI display (1024x768 at 64 Hz, max 64, best 1920x1080) -> INFO'
+        if (-not $ok) { Write-Host ("         got: {0}" -f (& $describe $r)) }
+    } catch {
+        $ok = $false
+        Write-TestResult $false "Display check: CI display threw: $($_.Exception.Message)"
+    }
+    if (-not $ok) { $fail++ }
+
+    # The whole health check on made-up displays: one proper item per real display,
+    # none for a virtual one, and never an array inside the result
+    $shapeCases = @(
+        @{ Name = 'one real display -> 1 item';     Modes = @((& $newRaw 'Microsoft Basic Display Adapter' 'Generic PnP Monitor' 1024 768 64 64 1920 1080)); Want = 1 },
+        @{ Name = 'Hyper-V display -> no items';    Modes = @((& $newRaw 'Microsoft Hyper-V Video' 'Generic PnP Monitor' 1024 768 64 64 1920 1080)); Want = 0 },
+        @{ Name = 'two real displays -> 2 items';   Modes = @((& $newRaw 'NVIDIA GeForce RTX 4070' 'DELL S2721DGF' 2560 1440 60 165 2560 1440),
+                                                              (& $newRaw 'NVIDIA GeForce RTX 4070' 'Generic PnP Monitor' 1920 1080 60 60 1920 1080)); Want = 2 },
+        @{ Name = 'no displays -> no items';        Modes = @(); Want = 0 }
+    )
+    foreach ($c in $shapeCases) {
+        try {
+            $items = @(Get-DisplayHealthChecks -Modes $c.Modes -OnBattery $false)
+            $ok = ($items.Count -eq $c.Want)
+            foreach ($i in $items) { if (-not (& $isGood $i)) { $ok = $false } }
+            Write-TestResult $ok "Display check: health items, $($c.Name) (got $($items.Count))"
+            if (-not $ok) { foreach ($i in $items) { Write-Host ("         item: {0}" -f (& $describe $i)) } }
+        } catch {
+            $ok = $false
+            Write-TestResult $false "Display check: health items, $($c.Name) threw: $($_.Exception.Message)"
+        }
+        if (-not $ok) { $fail++ }
+    }
+
     try {
         $modes = @(Get-DisplayModes)
-        Write-TestResult $true "Display check: display scan runs without throwing ($($modes.Count) display(s))"
+        $ok = $true
+        foreach ($m in $modes) { if ($null -eq $m -or $m -is [array]) { $ok = $false } }
+        Write-TestResult $ok "Display check: display scan runs without throwing ($($modes.Count) display(s))"
         foreach ($m in $modes) {
-            if ($m) { Write-Host ("         {0}: {1}x{2} at {3} Hz (max {4} Hz at this resolution, best {5}x{6})" -f $m.Name, $m.CurW, $m.CurH, $m.CurHz, $m.MaxHzAtCurRes, $m.MaxW, $m.MaxH) }
+            if (-not $m) { continue }
+            if ($m -is [array]) { Write-Host ("         bad display entry: {0}" -f (& $describe $m)); continue }
+            $note = ''
+            if (Test-DisplayVirtual $m) { $note = ' - virtual, not checked' }
+            Write-Host ("         {0} on '{1}': {2}x{3} at {4} Hz (max {5} Hz at this resolution, best {6}x{7}){8}" -f $m.Name, $m.Adapter, $m.CurW, $m.CurH, $m.CurHz, $m.MaxHzAtCurRes, $m.MaxW, $m.MaxH, $note)
         }
     } catch {
+        $ok = $false
         Write-TestResult $false "Display check: display scan threw: $($_.Exception.Message)"
-        $fail++
     }
+    if (-not $ok) { $fail++ }
 
     try {
         $items = @(Get-DisplayHealthChecks)
         $ok = $true
-        foreach ($i in $items) { if (-not $i -or @('OK', 'INFO', 'WARN') -notcontains [string]$i.Status -or -not $i.Text) { $ok = $false } }
+        foreach ($i in $items) { if (-not (& $isGood $i)) { $ok = $false } }
         Write-TestResult $ok "Display check: health items are well-formed ($($items.Count) item(s))"
+        foreach ($i in $items) {
+            if (& $isGood $i) { Write-Host ("         [{0}] {1}" -f $i.Status, $i.Text) }
+            else { Write-Host ("         bad item: {0}" -f (& $describe $i)) }
+        }
     } catch {
         $ok = $false
         Write-TestResult $false "Display check: health items threw: $($_.Exception.Message)"
