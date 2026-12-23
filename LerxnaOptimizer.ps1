@@ -129,7 +129,12 @@ try {
 $Script:Version   = '2.1'
 $Script:DataDir   = Join-Path $env:ProgramData 'LerxnaOptimizer'
 try { New-Item -ItemType Directory -Path $Script:DataDir -Force -ErrorAction Stop | Out-Null }
-catch { $Script:DataDir = $env:TEMP }
+catch {
+    # Our own subfolder of TEMP, so "Your temp files" cleanup can't wipe the Undo journal
+    $Script:DataDir = Join-Path $env:TEMP 'LerxnaOptimizer'
+    try { New-Item -ItemType Directory -Path $Script:DataDir -Force -ErrorAction Stop | Out-Null }
+    catch { $Script:DataDir = $env:TEMP }
+}
 $Script:LogFile    = Join-Path $Script:DataDir ("log_{0}.txt" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
 $Script:BackupFile = Join-Path $Script:DataDir 'startup_backup.json'
 $Script:JournalFile = Join-Path $Script:DataDir 'tweaks_backup.json'   # old values of every tweak, for Undo
@@ -714,9 +719,31 @@ function Restart-Explorer {
     $Script:NeedsExplorerRestart = $false
     if ($Script:Preview -or $Script:NonInteractive) { return }
     Pink "`n  Restarting Explorer to apply visual changes..."
-    Stop-Process -Name 'explorer' -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 2
-    if (-not (Get-Process -Name 'explorer' -ErrorAction SilentlyContinue)) { Start-Process 'explorer.exe' }
+    # Only this user's session: other users (fast user switching) keep their Explorer
+    $sid = $null
+    try { $sid = (Get-Process -Id $PID -ErrorAction Stop).SessionId } catch {}
+    $mine = {
+        @(Get-Process -Name 'explorer' -ErrorAction SilentlyContinue |
+            Where-Object { $null -eq $sid -or $_.SessionId -eq $sid })
+    }
+    $killed = @(& $mine)
+    $killedIds = @($killed | ForEach-Object { $_.Id })
+    foreach ($proc in $killed) {
+        try { Stop-Process -Id $proc.Id -Force -ErrorAction Stop } catch {}
+    }
+    # Windows normally restarts the shell by itself (AutoRestartShell), un-elevated.
+    # Wait up to ~10 s for that before starting it ourselves.
+    $back = $false
+    $tries = if ($killed.Count -gt 0) { 20 } else { 0 }
+    for ($i = 0; $i -lt $tries; $i++) {
+        Start-Sleep -Milliseconds 500
+        # A new process id, so a killed one that hasn't fully exited yet doesn't count
+        $new = @(& $mine | Where-Object { $killedIds -notcontains $_.Id })
+        if ($new.Count -gt 0) { $back = $true; break }
+    }
+    if (-not $back) {
+        try { Start-Process 'explorer.exe' -ErrorAction Stop } catch { Warn "Could not restart Explorer: $($_.Exception.Message)" }
+    }
 }
 
 # ============================================================
@@ -939,12 +966,26 @@ function Get-FolderSize {
     return [double]$total
 }
 
+# True if $Path is our data folder ($Script:DataDir) or one of its parent
+# folders, so cleanup never deletes the Undo journal, backups or the log
+function Test-IsProtectedPath {
+    param([string]$Path)
+    if (-not $Path -or -not $Script:DataDir) { return $false }
+    $p = $Path.TrimEnd('\', '/')
+    $d = ([string]$Script:DataDir).TrimEnd('\', '/')
+    if (-not $p -or -not $d) { return $false }
+    if ([string]::Equals($p, $d, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    return $d.StartsWith($p + '\', [System.StringComparison]::OrdinalIgnoreCase)
+}
+
 function Clear-Folder {
     param([string[]]$Paths)
     foreach ($p in $Paths) {
         if ($p -and (Test-Path -LiteralPath $p)) {
             Get-ChildItem -LiteralPath $p -Force -ErrorAction SilentlyContinue | ForEach-Object {
-                Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                if (-not (Test-IsProtectedPath $_.FullName)) {
+                    Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                }
             }
         }
     }
@@ -1301,7 +1342,15 @@ function Show-SystemReport {
 function New-RestorePoint {
     if ($Script:Preview) { Add-PreviewLine 'would create' 'a System Restore point'; return }
     Pink "`n  Creating a restore point (this can take a minute)..."
-    Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore' 'SystemRestorePointCreationFrequency' 0
+    # Windows allows only one restore point per 24 h unless this is 0. Set it only
+    # for the duration of this call and put the old value back afterwards.
+    $rpKey  = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore'
+    $rpName = 'SystemRestorePointCreationFrequency'
+    $rpOld  = $null
+    try {
+        $rpOld = Get-RegState $rpKey $rpName
+        Write-RegData $rpKey $rpName 0 'DWord'
+    } catch { Write-Log "RESTORE frequency override failed: $($_.Exception.Message)"; $rpOld = $null }
     try {
         if (Get-Command Checkpoint-Computer -ErrorAction SilentlyContinue) {
             Enable-ComputerRestore -Drive "$env:SystemDrive\" -ErrorAction SilentlyContinue
@@ -1316,6 +1365,13 @@ function New-RestorePoint {
     } catch {
         Warn "Could not create a restore point: $($_.Exception.Message)"
         Info "System Protection might be turned off for $($env:SystemDrive). You can still continue."
+    } finally {
+        if ($rpOld) {
+            try {
+                if ($rpOld.Exists) { Write-RegData $rpKey $rpName (ConvertTo-RegData $rpOld.Value $rpOld.Kind) $rpOld.Kind }
+                else { Remove-RegData $rpKey $rpName }
+            } catch { Write-Log "RESTORE frequency reset failed: $($_.Exception.Message)" }
+        }
     }
 }
 
@@ -3020,6 +3076,82 @@ function Test-MemoryIntegrityTweak {
 }
 
 # ============================================================
+# SMALL FIXES - tests for the restore-point frequency reset,
+# the protected data folder in cleanup and the per-session
+# Explorer restart (the fixes themselves are edited in place)
+# ============================================================
+function Test-SmallFixes {
+    $fail = 0
+    $check = {
+        param([bool]$Ok, [string]$Text)
+        Write-TestResult $Ok $Text
+        if ($Ok) { return 0 } else { return 1 }
+    }
+
+    # --- cleanup never deletes our data folder or a folder that contains it ---
+    try {
+        $d = [string]$Script:DataDir
+        $fail += & $check ([bool]$d) "Small fixes: data folder is set ($d)"
+        $fail += & $check (-not [string]::Equals($d.TrimEnd('\'), ([string]$env:TEMP).TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) `
+            'Small fixes: data folder is not the TEMP folder itself'
+        $fail += & $check ((Test-IsProtectedPath $d) -eq $true) 'Small fixes: data folder is protected from cleanup'
+        $fail += & $check ((Test-IsProtectedPath ($d.ToUpperInvariant() + '\')) -eq $true) 'Small fixes: protection ignores case and trailing backslash'
+        $parent = Split-Path -Parent $d
+        if ($parent) {
+            $fail += & $check ((Test-IsProtectedPath $parent) -eq $true) "Small fixes: parent folder $parent is protected"
+        }
+        $other = Join-Path $env:TEMP ('LerxnaUnrelated_' + [guid]::NewGuid().ToString('N'))
+        $fail += & $check ((Test-IsProtectedPath $other) -eq $false) 'Small fixes: unrelated folder is not protected'
+        $fail += & $check ((Test-IsProtectedPath ($d.TrimEnd('\') + 'X')) -eq $false) 'Small fixes: folder with a similar name is not protected'
+        $fail += & $check ((Test-IsProtectedPath (Join-Path $d 'sub')) -eq $false) 'Small fixes: subfolder of the data folder is not treated as a parent'
+        $fail += & $check ((Test-IsProtectedPath '') -eq $false) 'Small fixes: empty path is not protected'
+    } catch {
+        $fail += & $check $false "Small fixes: protected-path checks crashed: $($_.Exception.Message)"
+    }
+
+    # --- the fixed functions no longer contain the old behaviour ---
+    try {
+        $rp = (Get-Command New-RestorePoint -ErrorAction Stop).ScriptBlock.ToString()
+        $fail += & $check (-not ($rp -match 'Set-Reg\s')) 'Small fixes: restore point no longer uses a permanent Set-Reg'
+        $fail += & $check ($rp -match 'finally') 'Small fixes: restore point puts the frequency value back in finally'
+        $ex = (Get-Command Restart-Explorer -ErrorAction Stop).ScriptBlock.ToString()
+        $fail += & $check (-not ($ex -match "Stop-Process\s+-Name")) 'Small fixes: Explorer restart does not kill Explorer by name in every session'
+        $fail += & $check ($ex -match 'SessionId') 'Small fixes: Explorer restart filters by session'
+    } catch {
+        $fail += & $check $false "Small fixes: source checks crashed: $($_.Exception.Message)"
+    }
+
+    # --- in Preview mode both functions change nothing ---
+    $oldPreview = $Script:Preview
+    $oldNeeds   = $Script:NeedsExplorerRestart
+    $logCount   = $Script:PreviewLog.Count
+    try {
+        $rpKey  = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore'
+        $rpName = 'SystemRestorePointCreationFrequency'
+        $before = Format-RegState (Get-RegState $rpKey $rpName)
+        $explorerBefore = @(Get-Process -Name 'explorer' -ErrorAction SilentlyContinue).Count
+        $Script:Preview = $true
+        New-RestorePoint | Out-Null
+        Restart-Explorer | Out-Null
+        $Script:Preview = $oldPreview
+        $after = Format-RegState (Get-RegState $rpKey $rpName)
+        $explorerAfter = @(Get-Process -Name 'explorer' -ErrorAction SilentlyContinue).Count
+        $fail += & $check ($before -eq $after) "Small fixes: Preview restore point leaves $rpName unchanged ($after)"
+        $fail += & $check ($Script:PreviewLog.Count -gt $logCount) 'Small fixes: Preview restore point only prints a preview line'
+        $fail += & $check ($explorerBefore -eq $explorerAfter) 'Small fixes: Preview Explorer restart kills nothing'
+    } catch {
+        $fail += & $check $false "Small fixes: Preview checks crashed: $($_.Exception.Message)"
+    } finally {
+        $Script:Preview = $oldPreview
+        $Script:NeedsExplorerRestart = $oldNeeds
+        $extra = $Script:PreviewLog.Count - $logCount
+        if ($extra -gt 0) { $Script:PreviewLog.RemoveRange($logCount, $extra) }
+    }
+
+    return [int]$fail
+}
+
+# ============================================================
 # SELF-TEST (run by GitHub Actions on a real Windows machine)
 #   -SelfTest              : scan + preview every tweak, change nothing
 #   -SelfTest -RoundTrip   : also APPLY every tweak, UNDO it, and check
@@ -3135,6 +3267,7 @@ function Invoke-SelfTest {
     Write-Host ""
     Write-Host "== Feature tests ==" -ForegroundColor White
     $failures += [int](Test-MemoryIntegrityTweak)
+    $failures += [int](Test-SmallFixes)
 
     Write-Host ""
     if ($failures -eq 0) { Write-Host "SELF-TEST PASSED" -ForegroundColor Green; return 0 }
