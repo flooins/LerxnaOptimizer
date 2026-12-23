@@ -8232,6 +8232,478 @@ function Test-RuntimeCheck {
 }
 
 # ============================================================
+# "WHY IS MY PC SLOW RIGHT NOW?" (read-only, except closing apps you pick)
+# Measures how much processor time and disk/network activity every
+# program uses over a few seconds (two WMI snapshots of Win32_Process -
+# Get-Process can't read protected processes like Defender) and says
+# in plain English what the busy ones are: a Defender scan, Windows
+# Update, Search indexing, full RAM... Closing an app isn't a setting,
+# so it isn't journaled (there is nothing to undo).
+# ============================================================
+$Script:SlowNowPowerSaver = 'a1841308-3541-4fab-bc81-f71556f20b4a'   # built-in "Power saver" plan
+
+# Never offered in "close apps" (regex, matched against "name path"):
+# anti-cheat (closing one mid-game kicks you) and GPU driver helpers
+$Script:SlowNowNeverClose = 'EasyAntiCheat|\bBEService|BattlEye|FACEIT|AntiCheatExpert|\bACE-|GameGuard|nProtect|xigncode|mhyprot|' +
+                            'nvcontainer|NVDisplay\.Container|NVIDIA Share|NVIDIA Overlay|RadeonSoftware|AMD Software|\bamdow|AMDRSServ|AMDRSSrcExt|atieclxx'
+
+# What a busy program usually means. First match wins.
+# P = process name without .exe (regex, must match the whole name)
+# S = svchost only: one of the services inside it must match this
+$Script:ProcessExplain = @(
+    @{ P = 'MsMpEng|MpDefenderCoreService'; T = 'Microsoft Defender is scanning - usually finishes in a few minutes' }
+    @{ P = 'TiWorker|TrustedInstaller|MoUsoCoreWorker'; T = 'Windows Update is installing - let it finish, then restart' }
+    @{ P = 'svchost'; S = '^(wuauserv|UsoSvc)$'; T = 'Windows Update is installing - let it finish, then restart' }
+    @{ P = 'svchost'; S = '^DiagTrack$'; T = "Windows telemetry (see the 'Disable telemetry' tweak)" }
+    @{ P = 'SearchIndexer|SearchProtocolHost|SearchFilterHost'; T = "Windows Search is indexing files (see the 'Disable search indexing' tweak)" }
+    @{ P = 'CompatTelRunner'; T = "Windows telemetry (see the 'Disable telemetry' tweak)" }
+    @{ P = 'Memory Compression'; T = 'RAM is full - close some apps' }
+    @{ P = 'dwm'; T = 'Desktop/graphics - high when idle can mean a GPU driver problem' }
+    @{ P = 'System'; T = 'Drivers - constantly high means a driver problem (update your chipset, graphics and network drivers)' }
+    @{ P = 'WmiPrvSE'; T = 'An app keeps asking Windows for system info (often RGB/monitoring tools)' }
+    @{ P = 'OneDrive'; T = 'OneDrive is syncing' }
+    @{ P = 'msedge|chrome|firefox|brave|opera'; T = 'Browser tabs' }
+    @{ P = 'steamwebhelper'; T = "Steam's built-in browser" }
+)
+
+# Pure: the plain-English meaning of a busy program, or '' if we don't know it.
+# $Services: service names and/or display names running inside it (for svchost)
+function Get-ProcessExplanation {
+    param([string]$Name, [string[]]$Services = @())
+    $n = ([string]$Name) -replace '\.exe$', ''
+    foreach ($e in $Script:ProcessExplain) {
+        if ($n -notmatch "^(?:$($e.P))$") { continue }
+        if ($e.S) {
+            $hit = $false
+            foreach ($svc in @($Services)) { if ([string]$svc -match $e.S) { $hit = $true; break } }
+            if (-not $hit) { continue }
+        }
+        return [string]$e.T
+    }
+    return ''
+}
+
+# WMI numbers can be UInt64, strings (old WMI) or missing
+function ConvertTo-SlowNowNumber {
+    param($Value)
+    if ($null -eq $Value) { return [double]0 }
+    try { return [double]$Value } catch { return [double]0 }
+}
+
+# One look at every running process. Callers should wrap the result in @().
+function Get-ProcessSnapshot {
+    $props = @('ProcessId', 'Name', 'ExecutablePath', 'KernelModeTime', 'UserModeTime', 'ReadTransferCount', 'WriteTransferCount', 'WorkingSetSize')
+    $raw = @()
+    try { $raw = @(Get-CimInstance -ClassName Win32_Process -Property $props -ErrorAction Stop) }
+    catch { $raw = @(Get-CimSafe 'Win32_Process') }
+    $list = New-Object System.Collections.Generic.List[object]
+    foreach ($p in $raw) {
+        if ($null -eq $p) { continue }
+        $list.Add([pscustomobject]@{
+            ProcessId          = [int](ConvertTo-SlowNowNumber $p.ProcessId)
+            Name               = [string]$p.Name
+            ExecutablePath     = [string]$p.ExecutablePath
+            KernelModeTime     = ConvertTo-SlowNowNumber $p.KernelModeTime       # 100 ns units
+            UserModeTime       = ConvertTo-SlowNowNumber $p.UserModeTime         # 100 ns units
+            ReadTransferCount  = ConvertTo-SlowNowNumber $p.ReadTransferCount    # bytes
+            WriteTransferCount = ConvertTo-SlowNowNumber $p.WriteTransferCount   # bytes
+            WorkingSetSize     = ConvertTo-SlowNowNumber $p.WorkingSetSize       # bytes
+        })
+    }
+    return $list.ToArray()
+}
+
+# Pure: turns two snapshots into per-program activity, busiest first is up to the caller.
+#  CPU   = % of the whole processor (all cores) used between the snapshots
+#  IOMBs = MB per second read + written (files, network and devices)
+# Programs with the same name are added together, except svchost (one row per
+# process, so the services inside each one can be named). PID 0 (Idle) and
+# processes that aren't in both snapshots are left out. Callers should wrap the result in @().
+function ConvertTo-ProcessActivity {
+    param($Before, $After, [double]$ElapsedMs, [int]$Cores)
+    if ($ElapsedMs -le 0) { return @() }
+    if ($Cores -lt 1) { $Cores = 1 }
+    $seconds = $ElapsedMs / 1000.0
+    $old = @{}
+    foreach ($p in @($Before)) { if ($null -ne $p) { $old[[int]$p.ProcessId] = $p } }
+
+    $groups = @{}
+    $order = New-Object System.Collections.Generic.List[string]
+    foreach ($p in @($After)) {
+        if ($null -eq $p) { continue }
+        $procId = [int]$p.ProcessId
+        if ($procId -eq 0) { continue }
+        if (-not $old.ContainsKey($procId)) { continue }
+        $b = $old[$procId]
+        if ([string]$b.Name -ne [string]$p.Name) { continue }   # the PID was reused by another program
+
+        $dCpu = ((ConvertTo-SlowNowNumber $p.KernelModeTime) - (ConvertTo-SlowNowNumber $b.KernelModeTime)) +
+                ((ConvertTo-SlowNowNumber $p.UserModeTime) - (ConvertTo-SlowNowNumber $b.UserModeTime))
+        $dIo  = ((ConvertTo-SlowNowNumber $p.ReadTransferCount) - (ConvertTo-SlowNowNumber $b.ReadTransferCount)) +
+                ((ConvertTo-SlowNowNumber $p.WriteTransferCount) - (ConvertTo-SlowNowNumber $b.WriteTransferCount))
+        $cpu = $dCpu / ($ElapsedMs * 10000 * $Cores) * 100
+        if ($cpu -lt 0) { $cpu = 0 }
+        $io = $dIo / $seconds / 1MB
+        if ($io -lt 0) { $io = 0 }
+
+        $name = ([string]$p.Name) -replace '\.exe$', ''
+        if (-not $name) { $name = "PID $procId" }
+        $key = $name.ToLower()
+        if ($key -eq 'svchost') { $key = "svchost|$procId" }
+        if (-not $groups.ContainsKey($key)) {
+            $groups[$key] = [pscustomobject]@{
+                Name = $name; Label = $name; Instances = 0
+                Pids = (New-Object System.Collections.Generic.List[int]); Path = ''
+                CPU = [double]0; IOMBs = [double]0; MemMB = [double]0
+                Services = @(); ServiceNames = @(); Explain = ''
+            }
+            $order.Add($key)
+        }
+        $g = $groups[$key]
+        $g.Instances = $g.Instances + 1
+        $g.Pids.Add($procId)
+        if (-not $g.Path -and $p.ExecutablePath) { $g.Path = [string]$p.ExecutablePath }
+        $g.CPU   = $g.CPU + $cpu
+        $g.IOMBs = $g.IOMBs + $io
+        $g.MemMB = $g.MemMB + ((ConvertTo-SlowNowNumber $p.WorkingSetSize) / 1MB)
+    }
+
+    $out = New-Object System.Collections.Generic.List[object]
+    foreach ($key in $order) {
+        $g = $groups[$key]
+        if ($g.CPU -gt 100) { $g.CPU = [double]100 }
+        $g.CPU     = [math]::Round([double]$g.CPU, 1)
+        $g.IOMBs   = [math]::Round([double]$g.IOMBs, 2)
+        $g.MemMB   = [math]::Round([double]$g.MemMB, 0)
+        $g.Explain = Get-ProcessExplanation $g.Name
+        $out.Add($g)
+    }
+    return $out.ToArray()
+}
+
+# PID -> the services running in it (Name + DisplayName)
+function Get-ServiceProcessMap {
+    $map = @{}
+    foreach ($svc in @(Get-CimSafe 'Win32_Service' 'ProcessId <> 0')) {
+        if ($null -eq $svc) { continue }
+        $procId = [int](ConvertTo-SlowNowNumber $svc.ProcessId)
+        if ($procId -le 0) { continue }
+        if (-not $map.ContainsKey($procId)) { $map[$procId] = New-Object System.Collections.Generic.List[object] }
+        $map[$procId].Add([pscustomobject]@{ Name = [string]$svc.Name; DisplayName = [string]$svc.DisplayName })
+    }
+    return $map
+}
+
+# Names the services inside each svchost row: "svchost (Windows Update, ...)"
+function Add-ProcessServices {
+    param($Activity, $Map)
+    if ($null -eq $Map) { return }
+    foreach ($g in @($Activity)) {
+        if ($null -eq $g -or $g.Name -ne 'svchost') { continue }
+        $names = @(); $display = @()
+        foreach ($procId in @($g.Pids)) {
+            if (-not $Map.ContainsKey($procId)) { continue }
+            foreach ($svc in @($Map[$procId])) {
+                $names += [string]$svc.Name
+                if ($svc.DisplayName) { $display += [string]$svc.DisplayName } else { $display += [string]$svc.Name }
+            }
+        }
+        $g.ServiceNames = $names
+        $g.Services = $display
+        if ($display.Count -gt 0) {
+            $shown = (@($display | Select-Object -First 3)) -join ', '
+            if ($display.Count -gt 3) { $shown += ", +$($display.Count - 3) more" }
+            $g.Label = "svchost ($shown)"
+        }
+        $g.Explain = Get-ProcessExplanation 'svchost' ([string[]]($names + $display))
+    }
+}
+
+# Measures every program for $Seconds seconds. Callers should wrap the result in @().
+function Get-ProcessActivity {
+    param([int]$Seconds = 3)
+    if ($Seconds -lt 1) { $Seconds = 1 }
+    $before = @(Get-ProcessSnapshot)
+    if ($before.Count -eq 0) { return @() }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    Start-Sleep -Seconds $Seconds
+    $after = @(Get-ProcessSnapshot)
+    $sw.Stop()
+    if ($after.Count -eq 0) { return @() }
+    $act = @(ConvertTo-ProcessActivity $before $after $sw.Elapsed.TotalMilliseconds ([Environment]::ProcessorCount))
+    try { Add-ProcessServices $act (Get-ServiceProcessMap) } catch { Write-Log "SlowNow: couldn't read services: $($_.Exception.Message)" }
+    return $act
+}
+
+# Things besides busy programs that slow a PC down: full RAM, Power saver,
+# battery, an almost full Windows drive. Returns @{ RamPct; Reasons }
+function Get-SlowNowState {
+    $reasons = New-Object System.Collections.Generic.List[string]
+    $ramPct = $null
+    $os = Get-CimSafe 'Win32_OperatingSystem' | Select-Object -First 1
+    if ($os -and (ConvertTo-SlowNowNumber $os.TotalVisibleMemorySize) -gt 0) {
+        $total = ConvertTo-SlowNowNumber $os.TotalVisibleMemorySize
+        $free  = ConvertTo-SlowNowNumber $os.FreePhysicalMemory
+        $ramPct = [int][math]::Round(100 * ($total - $free) / $total, 0)
+        if ($ramPct -gt 90) { $reasons.Add("RAM is nearly full ($ramPct% used) - this is the main reason. Close apps you aren't using ([C] below).") }
+    }
+    $scheme = $null
+    try { $scheme = Get-ActivePowerScheme } catch {}
+    if ($scheme -and [string]$scheme.Guid -eq $Script:SlowNowPowerSaver) {
+        $reasons.Add("The 'Power saver' power plan is on - it slows the processor down on purpose. Pick Balanced or High performance.")
+    }
+    $onBattery = @(Get-CimSafe 'Win32_Battery' | Where-Object { $_ -and [int](ConvertTo-SlowNowNumber $_.BatteryStatus) -eq 1 })
+    if ($onBattery.Count -gt 0) {
+        $reasons.Add('Running on battery - Windows slows the processor down to save power. Plug in for full speed.')
+    }
+    if ($Script:Sys -and $null -ne $Script:Sys.DiskFreePct -and [double]$Script:Sys.DiskFreePct -lt 5) {
+        $reasons.Add("Your Windows drive is almost full ($($Script:Sys.DiskFreePct)% free) - Windows gets slow. See 'Where did my disk space go?' in the PC check-up.")
+    }
+    return @{ RamPct = $ramPct; Reasons = $reasons.ToArray() }
+}
+
+function Write-SlowNowRow {
+    param([string]$Value, $G)
+    $name = [string]$G.Label
+    if ($G.Instances -gt 1) { $name += " (x$($G.Instances))" }
+    Write-Host ("   {0,10}  {1,8}  " -f $Value, ("{0:N0} MB" -f $G.MemMB)) -ForegroundColor Cyan -NoNewline
+    Write-Host (Get-Short $name 70)
+}
+
+# May this row be offered in "close apps"? Not Windows itself, not protected
+# processes, not antivirus / anti-cheat / drivers ("Keep" in the startup list), not us.
+function Test-SlowNowClosable {
+    param($G)
+    if ($null -eq $G -or -not $G.Path) { return $false }
+    $win = $env:windir
+    if (-not $win) { $win = 'C:\Windows' }
+    if ([string]$G.Path -like "$win\*") { return $false }
+    if ($Script:ProtectedProcs -contains [string]$G.Name) { return $false }
+    if (@($G.Pids) -contains $PID) { return $false }
+    $text = "$($G.Name) $($G.Path)"
+    if ($text -match $Script:SlowNowNeverClose) { return $false }
+    foreach ($k in $Script:KnownApps) {
+        if ($k.R -eq 'Keep' -and $text -match $k.P) { return $false }
+    }
+    return $true
+}
+
+# Lets the user close one busy app at a time (by number)
+function Invoke-SlowNowClose {
+    param($Activity)
+    $cands = @(@($Activity) | Where-Object { Test-SlowNowClosable $_ } |
+        Sort-Object -Property @{ Expression = 'CPU'; Descending = $true }, @{ Expression = 'MemMB'; Descending = $true } |
+        Select-Object -First 10)
+    if ($cands.Count -eq 0) { Info "No apps to offer - only Windows, security and driver programs are busy."; return }
+    Write-Host ""
+    Write-Host ("   {0,3}  {1,7}  {2,8}  {3}" -f '#', 'CPU', 'MEMORY', 'APP') -ForegroundColor DarkGray
+    for ($i = 0; $i -lt $cands.Count; $i++) {
+        $g = $cands[$i]
+        $name = [string]$g.Label
+        if ($g.Instances -gt 1) { $name += " (x$($g.Instances))" }
+        Write-Host ("   {0,3}  {1,7}  {2,8}  " -f ($i + 1), ("{0:N1}%" -f $g.CPU), ("{0:N0} MB" -f $g.MemMB)) -ForegroundColor Cyan -NoNewline
+        Write-Host (Get-Short $name 60)
+    }
+    Info "Windows, antivirus, anti-cheat and driver programs aren't listed."
+    $valid = @('0')
+    for ($i = 1; $i -le $cands.Count; $i++) { $valid += [string]$i }
+    $c = Read-Choice 'Number of the app to close, or [0] cancel:' $valid
+    if ($c -eq '0') { return }
+    $g = $cands[[int]$c - 1]
+    $name = [string]$g.Name
+    if (-not (Ask "Close ${name}?" 'CAUTION' 'Unsaved work in it will be lost.')) { Skip "Closing $name"; return }
+    if ($Script:Preview) { Add-PreviewLine 'would close' "$name ($($g.Instances) process(es))"; return }
+    $closed = 0
+    foreach ($procId in @($g.Pids)) {
+        try { Stop-Process -Id $procId -Force -ErrorAction Stop; $closed++ }
+        catch { Write-Log "SlowNow: couldn't close $name (PID ${procId}): $($_.Exception.Message)" }
+    }
+    if ($closed -gt 0) { Done "Closed $name" }
+    else { Warn "Couldn't close $name - it may have closed already, or Windows refused." }
+}
+
+# PC check-up: "Why is my PC slow right now?"
+function Show-SlowNow {
+    param([int]$Seconds = 3)
+    while ($true) {
+        Section "Why is my PC slow right now?"
+        Write-Host "  Measuring for $Seconds seconds..." -ForegroundColor Gray
+        $act = @()
+        try { $act = @(Get-ProcessActivity -Seconds $Seconds) }
+        catch { Write-Log "SlowNow: measuring failed: $($_.Exception.Message)" }
+        if ($act.Count -eq 0) {
+            Warn "Couldn't measure the running programs (Windows' process list (WMI) didn't answer)."
+            return
+        }
+        $total = [double]0
+        foreach ($g in $act) { $total += [double]$g.CPU }
+        if ($total -gt 100) { $total = [double]100 }
+        $state = Get-SlowNowState
+
+        Write-Host ""
+        Write-Host ("   Processor busy: {0:N0}%" -f $total) -ForegroundColor White -NoNewline
+        if ($null -ne $state.RamPct) { Write-Host ("      RAM in use: {0}%" -f $state.RamPct) -ForegroundColor White }
+        else { Write-Host "" }
+
+        $topCpu = @($act | Where-Object { $_.CPU -ge 0.1 } | Sort-Object -Property CPU -Descending | Select-Object -First 8)
+        Write-Host ""
+        Pink "   Using the processor (CPU) the most:"
+        if ($topCpu.Count -eq 0) { Info "Nothing - your processor is idle." }
+        else {
+            Write-Host ("   {0,10}  {1,8}  {2}" -f 'CPU', 'MEMORY', 'PROGRAM') -ForegroundColor DarkGray
+            foreach ($g in $topCpu) { Write-SlowNowRow ("{0:N1}%" -f $g.CPU) $g }
+        }
+
+        $topIo = @($act | Where-Object { $_.IOMBs -ge 0.1 } | Sort-Object -Property IOMBs -Descending | Select-Object -First 5)
+        Write-Host ""
+        Pink "   Most disk/network activity:"
+        if ($topIo.Count -eq 0) { Info "Hardly any disk/network activity right now." }
+        else {
+            Write-Host ("   {0,10}  {1,8}  {2}" -f 'MB/s', 'MEMORY', 'PROGRAM') -ForegroundColor DarkGray
+            foreach ($g in $topIo) { Write-SlowNowRow ("{0:N1} MB/s" -f $g.IOMBs) $g }
+            Info "MB/s counts everything a program reads and writes: files, network and devices."
+        }
+
+        # What this means: system-wide reasons, then the busy programs we recognise
+        $lines = New-Object System.Collections.Generic.List[string]
+        foreach ($r in @($state.Reasons)) { if ($r) { $lines.Add([string]$r) } }
+        if ($total -ge 85) { $lines.Add(("Your processor is almost fully busy ({0:N0}%) - the programs at the top of the list are why." -f $total)) }
+        $seen = @{}
+        foreach ($g in @($topCpu + $topIo)) {
+            if (-not $g.Explain) { continue }
+            if ($g.CPU -lt 5 -and $g.IOMBs -lt 1) { continue }
+            if ($seen.ContainsKey($g.Explain)) { continue }
+            $seen[$g.Explain] = $true
+            $lines.Add("$($g.Label): $($g.Explain)")
+        }
+        Write-Host ""
+        Pink "   What this means:"
+        if ($lines.Count -eq 0) {
+            Done "Nothing is overloading your PC right now. If it feels slow at certain moments, run this again while it's happening."
+        } else {
+            foreach ($l in $lines) { Write-Host "   - $l" -ForegroundColor Yellow }
+        }
+
+        $c = Read-Choice '[C] close apps, [R] measure again, [0] back:' @('C', 'R', '0')
+        if ($c -eq '0') { return }
+        if ($c -eq 'C') { Invoke-SlowNowClose $act }
+    }
+}
+
+# Self-test (read-only). Returns the number of failures.
+function Test-SlowNow {
+    $fails = 0
+    $check = {
+        param([string]$Name, [scriptblock]$Block)
+        $ok = $false
+        try { $ok = [bool](& $Block) } catch { $Name = "$Name ($($_.Exception.Message))" }
+        Write-TestResult $ok "Slow PC check: $Name"
+        if ($ok) { return 0 } else { return 1 }
+    }
+    $mk = {
+        param([int]$Id, [string]$Name, [double]$K, [double]$U, [double]$R, [double]$W)
+        [pscustomobject]@{ ProcessId = $Id; Name = $Name; ExecutablePath = "D:\Apps\$Name"; KernelModeTime = $K; UserModeTime = $U
+                           ReadTransferCount = $R; WriteTransferCount = $W; WorkingSetSize = [double]100MB }
+    }
+    $before = @(
+        (& $mk 0  'System Idle Process' 0 0 0 0)
+        (& $mk 10 'app.exe' 0 0 0 0)
+        (& $mk 11 'app.exe' 1000 1000 0 0)
+        (& $mk 12 'down.exe' 5000000 0 0 0)
+        (& $mk 13 'gone.exe' 0 0 0 0)
+        (& $mk 14 'old.exe' 0 0 0 0)
+        (& $mk 20 'svchost.exe' 0 0 0 0)
+        (& $mk 21 'svchost.exe' 0 0 0 0)
+    )
+    $after = @(
+        (& $mk 0  'System Idle Process' 20000000 0 0 0)
+        (& $mk 10 'app.exe' 5000000 5000000 1048576 1048576)
+        (& $mk 11 'app.exe' 1000 1000 0 0)
+        (& $mk 12 'down.exe' 0 0 0 0)
+        (& $mk 14 'new.exe' 9000000 0 0 0)
+        (& $mk 15 'fresh.exe' 9000000 0 0 0)
+        (& $mk 20 'svchost.exe' 2000000 0 0 0)
+        (& $mk 21 'svchost.exe' 0 0 0 0)
+    )
+    $r = @(ConvertTo-ProcessActivity $before $after 1000 2)
+
+    $fails += & $check '2 cores, 1000 ms, 10,000,000 units = 50% CPU' {
+        $app = @($r | Where-Object { $_.Name -eq 'app' })
+        ($app.Count -eq 1) -and ([math]::Abs($app[0].CPU - 50) -lt 0.01) -and ($app[0].Instances -eq 2)
+    }
+    $fails += & $check '2 MB in 1 second = 2 MB/s' {
+        $app = @($r | Where-Object { $_.Name -eq 'app' })
+        ($app.Count -eq 1) -and ([math]::Abs($app[0].IOMBs - 2) -lt 0.01)
+    }
+    $fails += & $check 'Idle, exited, new and reused-PID processes are left out' {
+        $names = @($r | ForEach-Object { $_.Name })
+        $bad = @($names | Where-Object { @('System Idle Process', 'gone', 'old', 'new', 'fresh') -contains $_ })
+        ($bad.Count -eq 0) -and ($names -contains 'down')
+    }
+    $fails += & $check 'a counter that went down counts as 0, not negative' {
+        $d = @($r | Where-Object { $_.Name -eq 'down' })
+        ($d.Count -eq 1) -and ($d[0].CPU -eq 0) -and ($d[0].IOMBs -eq 0)
+    }
+    $fails += & $check 'each svchost gets its own row, named after its services' {
+        $svc = @($r | Where-Object { $_.Name -eq 'svchost' })
+        if ($svc.Count -ne 2) { throw "$($svc.Count) svchost rows" }
+        $map = @{ 20 = @([pscustomobject]@{ Name = 'wuauserv'; DisplayName = 'Windows Update' }) }
+        Add-ProcessServices $r $map
+        $wu = @($svc | Where-Object { @($_.Pids) -contains 20 })
+        ($wu.Count -eq 1) -and ($wu[0].Label -eq 'svchost (Windows Update)') -and ($wu[0].Explain -match 'Windows Update') -and ([math]::Abs($wu[0].CPU - 10) -lt 0.01)
+    }
+    $fails += & $check "TiWorker is explained as Windows Update"      { (Get-ProcessExplanation 'TiWorker') -match 'Windows Update' }
+    $fails += & $check "MsMpEng.exe is explained as Defender"         { (Get-ProcessExplanation 'MsMpEng.exe') -match 'Defender' }
+    $fails += & $check "svchost with wuauserv is Windows Update"      { (Get-ProcessExplanation 'svchost' @('wuauserv')) -match 'Windows Update' }
+    $fails += & $check "svchost with other services isn't explained"  { (Get-ProcessExplanation 'svchost' @('Dnscache')) -eq '' }
+    $fails += & $check "an unknown program isn't explained"           { (Get-ProcessExplanation 'notepad') -eq '' }
+    $fails += & $check "'System' doesn't match 'SystemSettings'"      { (Get-ProcessExplanation 'SystemSettings') -eq '' }
+    $fails += & $check 'close list skips Windows, protected and anti-cheat programs' {
+        $mkg = { param([string]$N, [string]$P) [pscustomobject]@{ Name = $N; Path = $P; Pids = @(999999) } }
+        $win = $env:windir
+        if (-not $win) { $win = 'C:\Windows' }
+        (-not (Test-SlowNowClosable (& $mkg 'notepad' "$win\System32\notepad.exe"))) -and
+        (-not (Test-SlowNowClosable (& $mkg 'MsMpEng' 'C:\ProgramData\Microsoft\Windows Defender\Platform\MsMpEng.exe'))) -and
+        (-not (Test-SlowNowClosable (& $mkg 'vgc' 'C:\Program Files\Riot Vanguard\vgc.exe'))) -and
+        (-not (Test-SlowNowClosable (& $mkg 'nopath' ''))) -and
+        (Test-SlowNowClosable (& $mkg 'Spotify' 'D:\Apps\Spotify\Spotify.exe'))
+    }
+    $fails += & $check 'close list skips anti-cheat and GPU driver helpers' {
+        $mkg = { param([string]$N, [string]$P) [pscustomobject]@{ Name = $N; Path = $P; Pids = @(999999) } }
+        (-not (Test-SlowNowClosable (& $mkg 'EasyAntiCheat' 'C:\Program Files (x86)\EasyAntiCheat\EasyAntiCheat.exe'))) -and
+        (-not (Test-SlowNowClosable (& $mkg 'BEService' 'C:\Program Files (x86)\Common Files\BattlEye\BEService.exe'))) -and
+        (-not (Test-SlowNowClosable (& $mkg 'faceit' 'C:\Program Files\FACEIT AC\faceit.exe'))) -and
+        (-not (Test-SlowNowClosable (& $mkg 'nvcontainer' 'C:\Program Files\NVIDIA Corporation\NvContainer\nvcontainer.exe'))) -and
+        (Test-SlowNowClosable (& $mkg 'Discord' 'C:\Program Files\Discord\Discord.exe'))
+    }
+    $fails += & $check 'Get-ProcessActivity -Seconds 1 measures this PC' {
+        $live = @(Get-ProcessActivity -Seconds 1)
+        if ($live.Count -eq 0) { throw 'no processes measured' }
+        foreach ($g in $live) {
+            if ($g.CPU -isnot [double] -or $g.CPU -lt 0) { throw "bad CPU for $($g.Name): $($g.CPU)" }
+            if ($g.IOMBs -isnot [double] -or $g.IOMBs -lt 0) { throw "bad MB/s for $($g.Name): $($g.IOMBs)" }
+        }
+        $top = @($live | Sort-Object -Property CPU -Descending | Select-Object -First 3 | ForEach-Object { "$($_.Label) $($_.CPU)%" })
+        Write-Host ("         {0} program(s) measured, busiest: {1}" -f $live.Count, ($top -join ', '))
+        $true
+    }
+    $fails += & $check 'Get-SlowNowState runs' {
+        $st = Get-SlowNowState
+        if ($null -eq $st) { throw 'returned nothing' }
+        if ($null -ne $st.RamPct -and ($st.RamPct -lt 0 -or $st.RamPct -gt 100)) { throw "RAM $($st.RamPct)%" }
+        foreach ($x in @($st.Reasons)) { if (-not ($x -is [string])) { throw 'a reason is not text' } }
+        $true
+    }
+    $fails += & $check 'Show-SlowNow returns in non-interactive mode' {
+        $wasNI = $Script:NonInteractive
+        $Script:NonInteractive = $true
+        try { Show-SlowNow -Seconds 1 | Out-Null } finally { $Script:NonInteractive = $wasNI }
+        $true
+    }
+    return [int]$fails
+}
+
+# ============================================================
 # SELF-TEST (run by GitHub Actions on a real Windows machine)
 #   -SelfTest              : scan + preview every tweak, change nothing
 #   -SelfTest -RoundTrip   : also APPLY every tweak, UNDO it, and check
@@ -8416,6 +8888,7 @@ function Invoke-SelfTest {
     $failures += [int](Test-DisplayCheck)
     $failures += [int](Test-SupportStatus)
     $failures += [int](Test-RuntimeCheck)
+    $failures += [int](Test-SlowNow)
 
     Write-Host ""
     if ($failures -eq 0) { Write-Host "SELF-TEST PASSED" -ForegroundColor Green; return 0 }
