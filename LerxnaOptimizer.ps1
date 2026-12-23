@@ -1527,6 +1527,10 @@ function Get-HealthChecks {
         }
     } catch { Write-Log "HEALTH windows update check failed: $($_.Exception.Message)" }
 
+    # ---- Is this Windows version still getting security updates? (+ Windows 11 readiness on Windows 10) ----
+    try { foreach ($r in @(Get-SupportHealthChecks)) { if ($r) { $results.Add($r) } } }
+    catch { Write-Log "HEALTH support status check failed: $($_.Exception.Message)" }
+
     # ---- User Account Control (missing values = Windows default, which is on) ----
     # Skipped when the repair state already found it: its WARN at the end covers it
     if (-not ($repair -and $repair.UAC)) {
@@ -2038,6 +2042,11 @@ function Initialize-Tweaks {
            Q = 'Turn disabled Windows services back on?'
            Note = (Format-RepairServicesNote $repair)
            Action = { Invoke-RepairServices } }
+
+        @{ Cat = 'Fix problems found on your PC'; Title = 'Stop pinning Windows to an old version'; Rec = $true; Show = [bool](Test-SupportPinFixNeeded)
+           Q = 'Stop pinning Windows to an old version, so Windows Update can install a supported one?'
+           Note = (Format-SupportPinNote)
+           Action = { Invoke-RepairSupportPin } }
 
         # ---------------- PERFORMANCE ----------------
         @{ Cat = 'Performance'; Title = 'Visual effects'; Rec = $true; Explorer = $true
@@ -6421,7 +6430,7 @@ function Test-RepairCategory {
     param([switch]$RoundTrip)
     $fails = 0
     $cat   = 'Fix problems found on your PC'
-    $titles = @('Turn Windows Update back on', 'Turn Microsoft Defender back on', 'Turn User Account Control back on', 'Turn essential services back on')
+    $titles = @('Turn Windows Update back on', 'Turn Microsoft Defender back on', 'Turn User Account Control back on', 'Turn essential services back on', 'Stop pinning Windows to an old version')
 
     # ---- read-only checks ----
     $state = $null
@@ -7336,6 +7345,409 @@ function Read-DriftPick {
 }
 
 # ============================================================
+# WINDOWS SUPPORT STATUS + WINDOWS 11 READINESS
+# "Is my Windows still getting security updates?" The last-update
+# check can't tell: an old Windows version keeps installing small
+# updates but stops getting security fixes. Dates are Microsoft's
+# lifecycle dates. Read-only, except the repair tweak
+# 'Stop pinning Windows to an old version' (via the change engine).
+# ============================================================
+$Script:SupportWUKey  = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
+$Script:SupportEsuEnd = '2026-10-13'   # last day of the consumer Windows 10 Extended Security Updates year
+$Script:SupportWin10End = '2025-10-14'
+
+# Last day of security updates per build and edition group ('ended' = long ago)
+$Script:SupportLifecycle = @(
+    @{ Build = 10240; Win = 10; Name = '1507'; HomePro = 'ended';      EntEdu = 'ended';      LTSC = '2025-10-14'; LtscName = 'LTSB 2015' }
+    @{ Build = 14393; Win = 10; Name = '1607'; HomePro = 'ended';      EntEdu = 'ended';      LTSC = '2026-10-13'; LtscName = 'LTSB 2016' }
+    @{ Build = 17763; Win = 10; Name = '1809'; HomePro = 'ended';      EntEdu = 'ended';      LTSC = '2029-01-09'; LtscName = 'LTSC 2019' }
+    @{ Build = 19044; Win = 10; Name = '21H2'; HomePro = '2023-06-13'; EntEdu = '2024-06-11'; LTSC = '2027-01-12'; IoTLTSC = '2032-01-13'; LtscName = 'LTSC 2021' }
+    @{ Build = 19045; Win = 10; Name = '22H2'; HomePro = '2025-10-14'; EntEdu = '2025-10-14' }
+    @{ Build = 22000; Win = 11; Name = '21H2'; HomePro = '2023-10-10'; EntEdu = '2024-10-08' }
+    @{ Build = 22621; Win = 11; Name = '22H2'; HomePro = '2024-10-08'; EntEdu = '2025-10-14' }
+    @{ Build = 22631; Win = 11; Name = '23H2'; HomePro = '2025-11-11'; EntEdu = '2026-11-10' }
+    @{ Build = 26100; Win = 11; Name = '24H2'; HomePro = '2026-10-13'; EntEdu = '2027-10-12'; LTSC = '2029-10-09'; IoTLTSC = '2034-10-10'; LtscName = 'LTSC 2024' }
+    @{ Build = 26200; Win = 11; Name = '25H2'; HomePro = '2027-10-12'; EntEdu = '2028-10-10' }
+)
+
+function ConvertTo-SupportDate {
+    param([string]$Text)
+    return [datetime]::ParseExact($Text, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Format-SupportMonth {
+    param([datetime]$Date)
+    return $Date.ToString('MMM yyyy', [Globalization.CultureInfo]::InvariantCulture)
+}
+
+# Pure: no registry or WMI, so it can be unit tested with any build/edition/date.
+# Returns @{ Status = OK/INFO/WARN; Version; EndDate; Text; Win; Group; IsLtsc } or $null (Server / unknown)
+function Get-WindowsSupportStatus {
+    param([int]$Build, [string]$EditionId = '', [datetime]$Now = (Get-Date), [string]$DisplayVersion = '')
+    if ($EditionId -match '^Server') { return $null }
+    if ($Build -le 0) { return $null }
+
+    # Order matters: IoTEnterpriseS must not fall into the IoTEnterprise group
+    $group = 'HomePro'   # Home, Pro, Pro Education, Pro for Workstations, and anything unknown
+    if     ($EditionId -match '^IoTEnterpriseS') { $group = 'IoTLTSC' }
+    elseif ($EditionId -match '^EnterpriseS')    { $group = 'LTSC' }
+    elseif ($EditionId -match '^Enterprise$|^EnterpriseN$|^Education|^IoTEnterprise$') { $group = 'EntEdu' }
+    $isLtsc = ($group -eq 'LTSC' -or $group -eq 'IoTLTSC')
+    $win    = 10
+    if ($Build -ge 22000) { $win = 11 }
+    $today  = $Now.Date
+    $res = @{ Status = 'OK'; Version = $DisplayVersion; EndDate = $null; Text = ''; Win = $win; Group = $group; IsLtsc = $isLtsc }
+
+    if ($Build -lt 10240) {
+        $res.Status = 'WARN'
+        if (-not $res.Version) { $res.Version = "build $Build" }
+        $res.Text = "This Windows version (build $Build) no longer gets security updates - it is older than Windows 10"
+        return $res
+    }
+
+    $rows     = @($Script:SupportLifecycle | Sort-Object { $_.Build })
+    $newest   = $rows[-1]
+    $newest11 = @($rows | Where-Object { $_.Win -eq 11 })[-1]
+    $row      = @($rows | Where-Object { $_.Build -eq $Build }) | Select-Object -First 1
+
+    if ($Build -gt $newest.Build) {
+        if (-not $res.Version) { $res.Version = "build $Build" }
+        $res.Text = "Windows $win $($res.Version): newer than this app knows - keep Windows Update on"
+        return $res
+    }
+
+    $endText = $null
+    $label   = ''
+    if ($row) {
+        if (-not $res.Version) { $res.Version = $row.Name }
+        $label = "Windows $win $($res.Version)"
+        if ($isLtsc) {
+            $endText = $row[$group]
+            if (-not $endText -and $group -eq 'IoTLTSC') { $endText = $row['LTSC'] }
+            if ($endText -and $row.LtscName) {
+                $iot = ''
+                if ($group -eq 'IoTLTSC') { $iot = 'IoT ' }
+                $label = "Windows $win $iot$($row.LtscName)"
+            }
+        }
+        if (-not $endText) {
+            # No LTSC date for this build: LTSC is treated like Enterprise
+            if ($group -eq 'HomePro') { $endText = $row['HomePro'] } else { $endText = $row['EntEdu'] }
+        }
+        if ($isLtsc -and -not $row.LtscName) { $label = "Windows $win $($res.Version) (LTSC)" }
+    } elseif ($win -eq 10) {
+        # 1511, 1703, 1903, 2004, 21H1 ... all long out of support
+        if (-not $res.Version) { $res.Version = "build $Build" }
+        $label   = "Windows 10 $($res.Version)"
+        $endText = 'ended'
+    } else {
+        # A Windows 11 build that is no release this app knows (an Insider Preview?)
+        if (-not $res.Version) { $res.Version = "build $Build" }
+        $res.Text = "Windows 11 $($res.Version): not a release this app knows (Insider Preview?) - support dates not checked"
+        return $res
+    }
+
+    $ended = ($endText -eq 'ended')
+    $end   = $null
+    if (-not $ended) { $end = ConvertTo-SupportDate $endText; $res.EndDate = $end }
+    $past  = $ended -or ($today -gt $end)
+    $soon  = (-not $past) -and (($end - $today).TotalDays -le 90)
+
+    # What to do next
+    $upgrade11 = 'install the newest version: Settings > Windows Update'
+    if ($Build -lt $newest11.Build) { $upgrade11 += " (look for 'version $($newest11.Name) is available')" }
+    $endMonth = 'a while ago'
+    if ($end) { $endMonth = Format-SupportMonth $end }
+
+    if (-not $past -and -not $soon) {
+        $res.Status = 'OK'
+        $res.Text   = "${label}: security updates until $endMonth"
+        return $res
+    }
+
+    if ($soon) {
+        $res.Status = 'INFO'
+        if ($isLtsc)       { $res.Text = "${label}: security updates end $endMonth - plan the move to a newer version with whoever set up this PC" }
+        elseif ($win -eq 11) { $res.Text = "${label}: security updates end $endMonth - $upgrade11" }
+        else               { $res.Text = "${label}: security updates end $endMonth - plan the move to Windows 11" }
+        return $res
+    }
+
+    # Past the end date
+    $res.Status = 'WARN'
+    if ($isLtsc) {
+        $res.Text = "$label no longer gets security updates (support ended $endMonth)"
+    } elseif ($win -eq 11) {
+        $res.Text = "$label no longer gets security updates (support ended $endMonth) - $upgrade11"
+    } elseif ($Build -eq 19045) {
+        $esuEnd = ConvertTo-SupportDate $Script:SupportEsuEnd
+        if ($group -eq 'EntEdu') {
+            $res.Text = 'Windows 10 no longer gets security updates (support ended Oct 2025) unless your organization pays for Extended Security Updates'
+        } elseif ($today -gt $esuEnd) {
+            $res.Text = 'Windows 10 no longer gets security updates (support ended Oct 2025; the optional Extended Security Updates year ended Oct 2026)'
+        } else {
+            $res.Text = "Windows 10 support ended Oct 2025 - this PC only gets security updates if it's enrolled in the optional Extended Security Updates year (until Oct 2026, Settings > Windows Update)"
+        }
+    } else {
+        $res.Text = "$label no longer gets security updates (this version's support ended $endMonth)"
+        if ($today -gt (ConvertTo-SupportDate $Script:SupportWin10End)) { $res.Text += ' - and Windows 10 itself is past end of support since Oct 2025' }
+        else { $res.Text += ' - update to Windows 10 22H2 or Windows 11 (Settings > Windows Update)' }
+    }
+    return $res
+}
+
+# The support status of this PC (or $null on Server)
+function Get-CurrentSupportStatus {
+    if ($Script:Sys -and $Script:Sys.IsServer) { return $null }
+    $cv = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+    $build = 0
+    if ($Script:Sys -and $Script:Sys.Build) { $build = [int]$Script:Sys.Build }
+    if (-not $build) { try { $build = [int](Get-RegValue $cv 'CurrentBuildNumber') } catch {} }
+    $edition = ''
+    if ($Script:Sys -and $Script:Sys.Edition) { $edition = [string]$Script:Sys.Edition }
+    if (-not $edition) { $edition = [string](Get-RegValue $cv 'EditionID') }
+    # DisplayVersion exists since 20H2; older builds use the table's name
+    $dv = [string](Get-RegValue $cv 'DisplayVersion')
+    return Get-WindowsSupportStatus -Build $build -EditionId $edition -Now (Get-Date) -DisplayVersion $dv
+}
+
+# Microsoft's own Windows 11 compatibility verdict (written by the Compatibility Appraiser task)
+function Get-Win11AppraiserVerdict {
+    $base = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\TargetVersionUpgradeExperienceIndicators'
+    $v = @{ Found = $false; Release = ''; UpgEx = ''; RedReason = ''; CpuBlocked = $false }
+    try {
+        $best = $null; $bestRank = -1
+        foreach ($k in @(Get-ChildItem -LiteralPath $base -ErrorAction Stop)) {
+            $name = [string]$k.PSChildName
+            # Subkeys are named like CO21H2, NI22H2, GE24H2: newest = highest year/half
+            if (-not ($name -match '(\d\d)H(\d)')) { continue }
+            $rank = [int]$Matches[1] * 10 + [int]$Matches[2]
+            if (-not [string]$k.GetValue('UpgEx', '')) { continue }
+            if ($rank -gt $bestRank) { $bestRank = $rank; $best = $k }
+        }
+        if ($best) {
+            $v.Found     = $true
+            $v.Release   = [string]$best.PSChildName
+            $v.UpgEx     = [string]$best.GetValue('UpgEx', '')
+            $v.RedReason = [string]$best.GetValue('RedReason', '')
+            $tokens = @($v.RedReason -split '[\s,;|]+' | Where-Object { $_ })
+            $v.CpuBlocked = [bool](@($tokens | Where-Object { $_ -match 'Cpu' }).Count -gt 0)
+        }
+    } catch {}
+    return $v
+}
+
+# What stops this Windows 10 PC from running Windows 11 (read-only)
+function Get-Win11Readiness {
+    $r = @{ Failed = @(); BiosOnly = $true; CpuUnknown = $false; LegacyBoot = $false; Mbr = $false; SecureBootOff = $false }
+    $s = $Script:Sys
+
+    # TPM 2.0, turned on
+    try {
+        $tpm = Get-CimSafe 'Win32_Tpm' -Namespace 'root/cimv2/Security/MicrosoftTpm' | Where-Object { $_ } | Select-Object -First 1
+        $tpmVer = ''
+        if ($tpm -and $tpm.SpecVersion) { $tpmVer = ([string]$tpm.SpecVersion).Split(',')[0].Trim() }
+        if (-not $tpm -or $tpm.IsEnabled_InitialValue -eq $false) {
+            $r.Failed += 'TPM 2.0 turned on (BIOS: fTPM on AMD, PTT on Intel)'
+        } elseif ($tpmVer -and $tpmVer -notlike '2.0*') {
+            $r.Failed += "TPM 2.0 (yours reports TPM $tpmVer)"
+            $r.BiosOnly = $false
+        }
+    } catch { Write-Log "SUPPORT tpm check failed: $($_.Exception.Message)" }
+
+    # UEFI boot (PEFirmwareType: 1 = legacy BIOS, 2 = UEFI). Secure Boot must be
+    # supported, not switched on, so "off" is only a tip.
+    try {
+        $fw = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control' 'PEFirmwareType'
+        $sbKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State'
+        $uefi = $false
+        if ($null -ne $fw) { $uefi = ([int]$fw -eq 2) } else { $uefi = Test-RegKey $sbKey }
+        if (-not $uefi) {
+            $r.LegacyBoot = $true
+            $r.BiosOnly   = $false
+            $r.Failed    += 'UEFI boot mode instead of Legacy/CSM (BIOS)'
+        } else {
+            $sb = Get-RegValue $sbKey 'UEFISecureBootEnabled'
+            if ($null -ne $sb -and [int]$sb -ne 1) { $r.SecureBootOff = $true }
+        }
+    } catch { Write-Log "SUPPORT boot mode check failed: $($_.Exception.Message)" }
+
+    # System disk: GPT and at least 64 GB
+    $diskBytes = 0.0
+    if ($Script:Has.Storage -and (Get-Command Get-Partition -ErrorAction SilentlyContinue) -and (Get-Command Get-Disk -ErrorAction SilentlyContinue)) {
+        try {
+            $disk = Get-Partition -DriveLetter $env:SystemDrive.Substring(0, 1) -ErrorAction Stop | Get-Disk -ErrorAction Stop | Select-Object -First 1
+            if ($disk) {
+                if ([string]$disk.PartitionStyle -eq 'MBR') { $r.Mbr = $true }
+                if ($disk.Size) { $diskBytes = [double]$disk.Size }
+            }
+        } catch { Write-Log "SUPPORT disk check failed: $($_.Exception.Message)" }
+    }
+    if ($r.Mbr) {
+        $r.Failed  += 'a GPT system disk (yours is MBR)'
+        $r.BiosOnly = $false
+    }
+    $smallDisk = $false
+    if ($diskBytes -gt 0) { $smallDisk = $diskBytes -lt 60e9 }   # "64 GB" disks show a bit less
+    elseif ($s -and $s.DiskSizeGB -gt 0) { $smallDisk = $s.DiskSizeGB -lt 55 }
+    if ($smallDisk) { $r.Failed += 'a 64 GB or bigger system disk'; $r.BiosOnly = $false }
+
+    # RAM (Windows shows a little less than what's installed) and 64-bit
+    if ($s -and $s.RamGB -gt 0 -and $s.RamGB -lt 3.5) { $r.Failed += "4 GB of RAM (yours has $($s.RamGB) GB)"; $r.BiosOnly = $false }
+    if ($s -and $s.Arch -eq 'x86') { $r.Failed += '64-bit Windows (yours is 32-bit - needs a clean install)'; $r.BiosOnly = $false }
+
+    # Processor: only Microsoft's appraiser knows the supported-CPU list
+    $v = Get-Win11AppraiserVerdict
+    if (-not $v.Found) { $r.CpuUnknown = $true }
+    elseif ($v.CpuBlocked) { $r.Failed += "a supported processor (Microsoft's check says yours isn't on the Windows 11 list)"; $r.BiosOnly = $false }
+
+    return $r
+}
+
+# Pinned by policy to a feature version (TargetReleaseVersion = 1)
+function Test-SupportPinned {
+    $st = Get-RegState $Script:SupportWUKey 'TargetReleaseVersion'
+    return [bool]($st.Exists -and $null -ne $st.Value -and ([string]$st.Value) -eq '1')
+}
+
+# Show the repair tweak? Pinned + no longer supported + not set by IT on purpose
+function Test-SupportPinFixNeeded {
+    try {
+        if (-not (Test-SupportPinned)) { return $false }
+        $st = Get-CurrentSupportStatus
+        if (-not $st -or $st.Status -ne 'WARN') { return $false }
+        return [bool](-not (Test-RepairManaged))
+    } catch { return $false }
+}
+
+function Format-SupportPinNote {
+    $text = "A debloat tool or a 'stay on Windows 10 / stay on this version' guide set a policy that keeps Windows on an old version, and that version no longer gets security updates.`nThis removes the pin so Windows Update can offer the newest version again (on Windows 10 that's the free Windows 11 upgrade, if your PC supports it)."
+    try {
+        $found = @()
+        foreach ($n in @('ProductVersion', 'TargetReleaseVersionInfo')) {
+            $val = Get-RegValue $Script:SupportWUKey $n
+            if ($val) { $found += "$n = $val" }
+        }
+        if ($found.Count) { $text += "`nFound: TargetReleaseVersion = 1; $($found -join '; ')" }
+    } catch {}
+    return $text
+}
+
+function Invoke-RepairSupportPin {
+    foreach ($n in @('TargetReleaseVersion', 'TargetReleaseVersionInfo', 'ProductVersion')) {
+        Remove-Reg $Script:SupportWUKey $n
+    }
+}
+
+# ---------------- for the PC report ----------------
+# The support status line, a pin warning, and (on Windows 10) one Windows 11 readiness line
+function Get-SupportHealthChecks {
+    $results = New-Object System.Collections.Generic.List[object]
+    try {
+        if ($Script:Sys -and $Script:Sys.IsServer) { return $results.ToArray() }
+        $st = Get-CurrentSupportStatus
+        if (-not $st) { return $results.ToArray() }
+        $results.Add([pscustomobject]@{ Status = $st.Status; Text = $st.Text })
+
+        if ($st.Status -eq 'WARN' -and (Test-SupportPinFixNeeded)) {
+            $results.Add([pscustomobject]@{ Status = 'WARN'; Text = 'Windows Update is pinned to this old version by a policy (option 2 > Fix problems can fix this)' })
+        }
+
+        $build = 0
+        if ($Script:Sys -and $Script:Sys.Build) { $build = [int]$Script:Sys.Build }
+        if (-not $build) { $build = [int](Get-RegValue 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' 'CurrentBuildNumber') }
+        if ($build -ge 10240 -and $build -lt 22000 -and -not $st.IsLtsc) {
+            $rd = Get-Win11Readiness
+            $cpuHint = "CPU: check with Microsoft's PC Health Check app (Windows' own compatibility data is missing - turning off the telemetry tasks, as this app's privacy tweak does, stops it updating)"
+            $sbTip = ''
+            if ($rd.SecureBootOff) { $sbTip = ' (also turn on Secure Boot in the BIOS - recommended)' }
+            if (@($rd.Failed).Count -eq 0) {
+                if ($rd.CpuUnknown) {
+                    $results.Add([pscustomobject]@{ Status = 'INFO'; Text = "Windows 11: TPM, boot mode, RAM and disk are ready; $cpuHint$sbTip" })
+                } else {
+                    $results.Add([pscustomobject]@{ Status = 'OK'; Text = "Your PC can run Windows 11 - Settings > Windows Update or Microsoft's Installation Assistant$sbTip" })
+                }
+            } else {
+                $txt = "Windows 11 needs: $(@($rd.Failed) -join ', ')"
+                if ($rd.BiosOnly) { $txt += ' - often just BIOS settings' }
+                if ($rd.CpuUnknown) { $txt += "; $cpuHint" }
+                if ($rd.LegacyBoot -or $rd.Mbr) {
+                    $txt += ". Careful: switching the BIOS from Legacy/CSM to UEFI needs the disk converted with MBR2GPT first or Windows won't boot - don't just flip the BIOS setting"
+                }
+                $results.Add([pscustomobject]@{ Status = 'INFO'; Text = $txt })
+            }
+        }
+    } catch { Write-Log "SUPPORT health check failed: $($_.Exception.Message)" }
+    return $results.ToArray()
+}
+
+# ---------------- tests ----------------
+function Test-SupportStatus {
+    $fails = 0
+    $check = {
+        param([string]$Name, [scriptblock]$Block)
+        $ok = $false
+        try { $ok = [bool](& $Block) } catch { $Name = "$Name ($($_.Exception.Message))" }
+        Write-TestResult $ok "Support status: $Name"
+        if ($ok) { return 0 } else { return 1 }
+    }
+    $d = { param([string]$t) [datetime]::ParseExact($t, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) }
+
+    $cases = @(
+        @{ B = 19045; E = 'Core';           N = '2026-12-01'; S = 'WARN' }
+        @{ B = 26200; E = 'Professional';   N = '2026-12-01'; S = 'OK' }
+        @{ B = 26100; E = 'Core';           N = '2026-08-01'; S = 'INFO' }
+        @{ B = 26100; E = 'Enterprise';     N = '2026-12-01'; S = 'OK' }
+        @{ B = 19044; E = 'EnterpriseS';    N = '2026-12-01'; S = 'INFO' }
+        @{ B = 99999; E = 'Core';           N = '2026-12-01'; S = 'OK' }
+        @{ B = 19045; E = 'Enterprise';     N = '2026-12-01'; S = 'WARN' }
+        @{ B = 22631; E = 'Professional';   N = '2026-12-01'; S = 'WARN' }
+        @{ B = 17763; E = 'EnterpriseS';    N = '2026-12-01'; S = 'OK' }
+        @{ B = 18363; E = 'Professional';   N = '2026-12-01'; S = 'WARN' }
+    )
+    foreach ($c in $cases) {
+        $fails += & $check "$($c.B) $($c.E) on $($c.N) is $($c.S)" {
+            $r = Get-WindowsSupportStatus -Build $c.B -EditionId $c.E -Now (& $d $c.N)
+            if (-not $r) { throw 'returned nothing' }
+            if (-not ([string]$r.Text).Trim()) { throw 'no text' }
+            if ($r.Status -ne $c.S) { throw "got $($r.Status): $($r.Text)" }
+            $true
+        }
+    }
+    $fails += & $check 'IoTEnterpriseS is not mistaken for IoTEnterprise (24H2 IoT LTSC ends 2034)' {
+        $r = Get-WindowsSupportStatus -Build 26100 -EditionId 'IoTEnterpriseS' -Now (& $d '2026-12-01')
+        ($r.Status -eq 'OK') -and ($r.EndDate -is [datetime]) -and ($r.EndDate.Year -eq 2034)
+    }
+    $fails += & $check 'Windows 10 Home text says support ended' {
+        $r = Get-WindowsSupportStatus -Build 19045 -EditionId 'Core' -Now (& $d '2026-12-01')
+        ([string]$r.Text) -match 'no longer gets security updates'
+    }
+    $fails += & $check 'LTSC is never told to upgrade' {
+        $r = Get-WindowsSupportStatus -Build 10240 -EditionId 'EnterpriseS' -Now (& $d '2026-12-01')
+        ($r.Status -eq 'WARN') -and (([string]$r.Text) -notmatch 'Windows Update|Windows 11')
+    }
+    $fails += & $check 'Server editions return nothing' {
+        $null -eq (Get-WindowsSupportStatus -Build 20348 -EditionId 'ServerDatacenter' -Now (& $d '2026-12-01'))
+    }
+    $fails += & $check 'Get-CurrentSupportStatus runs on this PC' {
+        $r = Get-CurrentSupportStatus
+        if ($r) { Write-Host "         this PC: [$($r.Status)] $($r.Text)" } else { Write-Host '         this PC: not checked (Windows Server)' }
+        ($null -eq $r) -or (@('OK', 'WARN', 'INFO') -contains $r.Status)
+    }
+    $fails += & $check 'Get-Win11Readiness runs' {
+        $r = Get-Win11Readiness
+        ($r -is [hashtable]) -and ($r.ContainsKey('Failed')) -and ($r.CpuUnknown -is [bool])
+    }
+    $fails += & $check 'Get-SupportHealthChecks runs and every result has a valid status' {
+        $h = @(Get-SupportHealthChecks)
+        foreach ($c in $h) { if (@('OK', 'WARN', 'INFO') -notcontains [string]$c.Status -or -not ([string]$c.Text).Trim()) { throw "bad item: $($c.Status) $($c.Text)" } }
+        $true
+    }
+    $fails += & $check 'pin repair tweak visibility check returns true/false' { (Test-SupportPinFixNeeded) -is [bool] }
+    return [int]$fails
+}
+
+# ============================================================
 # SELF-TEST (run by GitHub Actions on a real Windows machine)
 #   -SelfTest              : scan + preview every tweak, change nothing
 #   -SelfTest -RoundTrip   : also APPLY every tweak, UNDO it, and check
@@ -7518,6 +7930,7 @@ function Invoke-SelfTest {
     $failures += [int](Test-CheckupMenu)
     $failures += [int](Test-DeviceCheck)
     $failures += [int](Test-DisplayCheck)
+    $failures += [int](Test-SupportStatus)
 
     Write-Host ""
     if ($failures -eq 0) { Write-Host "SELF-TEST PASSED" -ForegroundColor Green; return 0 }
