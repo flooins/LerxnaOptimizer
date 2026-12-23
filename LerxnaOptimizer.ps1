@@ -1930,6 +1930,8 @@ function Initialize-Tweaks {
     $hib  = Get-HiberInfo
     $mi   = Get-MemoryIntegrityState
     $bloatTargets = @(Get-BloatServiceTargets)
+    # A school/work policy can turn Storage Sense off; then the setting would do nothing
+    $policyBlocksSS = (Get-RegValue 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\StorageSense' 'AllowStorageSenseGlobal') -eq 0
     $bloatLabels  = @($bloatTargets | ForEach-Object { $_.Label } | Select-Object -Unique)
     $laptopWarn   = if ($s.IsLaptop) { "`nYou're on a laptop: this uses more battery." } else { '' }
     $diskNote     = if ($s.IsHDD) { "Your Windows drive is a hard drive (HDD) - SysMain helps apps open faster there. Keeping it is recommended." }
@@ -2017,6 +2019,22 @@ function Initialize-Tweaks {
            Q = 'Stop Windows from uploading updates to other PCs on the internet? (Delivery Optimization)'
            Note = 'Saves upload bandwidth. Updates still download normally.'
            Action = { Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization' 'DODownloadMode' 0 } }
+
+        # StoragePolicy values (the same ones Settings > Storage Sense writes):
+        #  '01' on/off, '2048' how often (1/7/30 days, 0 = when space is low), '04' temp files,
+        #  '08' Recycle Bin, '256' Recycle Bin age in days. '32'/'512' (Downloads) are deliberately NOT set.
+        @{ Cat = 'Performance'; Title = 'Automatic cleanup (Storage Sense)'; Rec = $true
+           Show = ($s.Build -ge 17763 -and -not $policyBlocksSS -and -not $s.IsServer)
+           Q = 'Let Windows clean temp files and old Recycle Bin items automatically every month?'
+           Note = "Never touches your Downloads folder or personal files."
+           Action = {
+               $sp = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy'
+               Set-Reg $sp '01' 1
+               Set-Reg $sp '2048' 30
+               Set-Reg $sp '04' 1
+               Set-Reg $sp '08' 1
+               Set-Reg $sp '256' 30
+           } }
 
         @{ Cat = 'Performance'; Title = 'Faster shutdown'; Rec = $true
            Q = 'Make shutdown faster? (waits less for frozen apps/services)'
@@ -3164,6 +3182,7 @@ function Invoke-StartupScanner {
 # ============================================================
 function Invoke-Cleanup {
     Section "Junk File Cleanup"
+    Show-SpaceReport -NoHeader
     Write-Host "  Measuring junk files..." -ForegroundColor Gray
     $targets = @(
         [pscustomobject]@{ Name = 'Your temp files'; Paths = @($env:TEMP) }
@@ -5327,6 +5346,347 @@ function Test-AppUpdates {
 }
 
 # ============================================================
+# DISK SPACE REPORT ("Where did my disk space go?")
+#  - Get-SpaceReport / Show-SpaceReport : read-only, measures the
+#    usual space hogs with a time limit per folder
+#  - Invoke-RemoveWindowsOld            : removes the previous
+#    Windows version with Disk Cleanup (through the change engine)
+# ============================================================
+$Script:WindowsOldPath = "$env:SystemDrive\Windows.old"
+
+function Test-WindowsOldExists {
+    try { return [System.IO.Directory]::Exists($Script:WindowsOldPath) } catch { return $false }
+}
+
+# Adds up file sizes under the given folders, but stops after $Seconds.
+# Returns @{ Bytes; Capped } - Capped = $true means "at least this much".
+function Get-FolderSizeCapped {
+    param([string[]]$Paths, [int]$Seconds = 10)
+    $total  = [double]0
+    $capped = $false
+    $sw     = [Diagnostics.Stopwatch]::StartNew()
+    $stack  = New-Object 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
+    foreach ($p in @($Paths)) {
+        if (-not $p) { continue }
+        try { if ([System.IO.Directory]::Exists($p)) { $stack.Push((New-Object System.IO.DirectoryInfo -ArgumentList $p)) } } catch {}
+    }
+    while ($stack.Count -gt 0) {
+        if ($sw.Elapsed.TotalSeconds -ge $Seconds) { $capped = $true; break }
+        $dir = $stack.Pop()
+        try { foreach ($f in $dir.GetFiles()) { $total += [double]$f.Length } } catch {}
+        try {
+            foreach ($d in $dir.GetDirectories()) {
+                # Skip junctions/links so nothing is counted twice (or loops forever)
+                if (($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) { $stack.Push($d) }
+            }
+        } catch {}
+    }
+    $sw.Stop()
+    return [pscustomobject]@{ Bytes = $total; Capped = $capped }
+}
+
+# Library folders listed in Steam's libraryfolders.vdf (pure function, unit-tested)
+function Get-SteamLibraryPaths {
+    param([string]$VdfText)
+    $list = New-Object System.Collections.Generic.List[string]
+    if (-not $VdfText) { return $list.ToArray() }
+    foreach ($m in [regex]::Matches($VdfText, '"path"\s+"([^"]+)"')) {
+        $p = $m.Groups[1].Value -replace '\\\\', '\'
+        if (-not $list.Contains($p)) { $list.Add($p) }
+    }
+    return $list.ToArray()
+}
+
+# Every Steam "steamapps\common" folder on this PC
+function Get-SteamGameFolders {
+    $libs = New-Object System.Collections.Generic.List[string]
+    $steam = [string](Get-RegValue 'HKCU:\Software\Valve\Steam' 'SteamPath')
+    if ($steam) {
+        $steam = $steam -replace '/', '\'
+        $libs.Add($steam)
+        $vdf = Join-Path $steam 'steamapps\libraryfolders.vdf'
+        if (Test-FileExists $vdf) {
+            $text = ''
+            try { $text = [System.IO.File]::ReadAllText($vdf) } catch {}
+            foreach ($l in @(Get-SteamLibraryPaths $text)) { if ($l) { $libs.Add($l) } }
+        }
+    }
+    $seen = @{}
+    $result = New-Object System.Collections.Generic.List[string]
+    foreach ($l in $libs) {
+        $common = Join-Path $l.TrimEnd('\') 'steamapps\common'
+        $key = $common.ToLower()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        try { if ([System.IO.Directory]::Exists($common)) { $result.Add($common) } } catch {}
+    }
+    return $result.ToArray()
+}
+
+function New-SpaceItem {
+    param([string]$Name, [string]$Path, $Bytes, [string]$Advice, [bool]$Capped = $false)
+    return [pscustomobject]@{ Name = $Name; Path = $Path; Bytes = [double]$Bytes; Advice = $Advice; Capped = $Capped }
+}
+
+# Read-only: measures the usual places disk space goes. Returns objects
+# { Name; Path; Bytes; Advice; Capped } (unsorted).
+function Get-SpaceReport {
+    param([int]$Seconds = 10)
+    $items = New-Object System.Collections.Generic.List[object]
+
+    $oneDriveRoots = @($env:OneDrive, $env:OneDriveConsumer, $env:OneDriveCommercial |
+        Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') + '\' } | Select-Object -Unique)
+
+    $folders = New-Object System.Collections.Generic.List[object]
+    $folders.Add(@{ Name = 'Windows.old (previous Windows)'; Path = $Script:WindowsOldPath; User = $false
+                    Advice = "Your previous Windows - safe to remove once you're happy with this version (Windows also deletes it by itself after about 10 days)." })
+    $userDirs = @(
+        @{ Name = 'Downloads'; Path = "$env:USERPROFILE\Downloads"; Advice = 'Check for old installers and files you no longer need.' }
+        @{ Name = 'Desktop';   Path = [Environment]::GetFolderPath('Desktop'); Advice = 'Move or delete big files you no longer need.' }
+        @{ Name = 'Videos';    Path = [Environment]::GetFolderPath('MyVideos'); Advice = 'Videos are big - move old ones to an external drive.' }
+        @{ Name = 'Documents'; Path = [Environment]::GetFolderPath('MyDocuments'); Advice = 'Look for big files you no longer need.' }
+    )
+    foreach ($u in $userDirs) { $u.User = $true; $folders.Add($u) }
+    foreach ($g in @(Get-SteamGameFolders)) {
+        $folders.Add(@{ Name = "Steam games ($g)"; Path = $g; User = $false; Advice = "Uninstall games you don't play from the launcher." })
+    }
+    $folders.Add(@{ Name = 'Epic Games'; Path = "$env:ProgramFiles\Epic Games"; User = $false; Advice = "Uninstall games you don't play from the launcher." })
+    $folders.Add(@{ Name = 'Xbox / Game Pass games'; Path = "$env:SystemDrive\XboxGames"; User = $false; Advice = "Uninstall games you don't play from the launcher." })
+
+    $seen = @{}
+    foreach ($f in $folders) {
+        $path = [string]$f.Path
+        if (-not $path) { continue }
+        $key = $path.TrimEnd('\').ToLower()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        $exists = $false
+        try { $exists = [System.IO.Directory]::Exists($path) } catch {}
+        if (-not $exists) { continue }
+        $advice = [string]$f.Advice
+        if ($f.User) {
+            foreach ($r in $oneDriveRoots) {
+                if (($path.TrimEnd('\') + '\').StartsWith($r, [StringComparison]::OrdinalIgnoreCase)) {
+                    $advice += ' (includes OneDrive files that may be online-only)'
+                    break
+                }
+            }
+        }
+        $size = Get-FolderSizeCapped @($path) $Seconds
+        $items.Add((New-SpaceItem $f.Name $path $size.Bytes $advice $size.Capped))
+    }
+
+    # Hidden system files
+    $sysFiles = @(
+        @{ Name = 'Hibernation file (hiberfil.sys)'; File = 'hiberfil.sys'; Advice = 'Turn off hibernation in Performance tweaks to free this.' }
+        @{ Name = 'Page file (pagefile.sys)';        File = 'pagefile.sys'; Advice = 'Windows needs this as extra memory - best left alone.' }
+    )
+    foreach ($sf in $sysFiles) {
+        $full = Join-Path $env:SystemDrive $sf.File
+        $fi = $null
+        try { $fi = Get-Item -Force -LiteralPath $full -ErrorAction Stop } catch {}
+        if ($fi) { $items.Add((New-SpaceItem $sf.Name $full $fi.Length $sf.Advice)) }
+    }
+
+    # Biggest installed programs (size as reported by the program's installer)
+    $progs = @()
+    try {
+        $progs = @(Get-ItemProperty -Path $Script:UninstallKeys -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -and $_.EstimatedSize -and $_.SystemComponent -ne 1 })
+    } catch {}
+    $bySize = @{}
+    foreach ($p in $progs) {
+        $kb = 0
+        try { $kb = [double]$p.EstimatedSize } catch { continue }
+        if ($kb -le 0) { continue }
+        $name = ([string]$p.DisplayName).Trim()
+        if (-not $bySize.ContainsKey($name) -or $bySize[$name].KB -lt $kb) {
+            $bySize[$name] = @{ KB = $kb; Path = [string]$p.InstallLocation }
+        }
+    }
+    $top = @($bySize.GetEnumerator() | Sort-Object { $_.Value.KB } -Descending | Select-Object -First 10)
+    foreach ($e in $top) {
+        $items.Add((New-SpaceItem "Program: $($e.Key)" $e.Value.Path ($e.Value.KB * 1KB) 'Uninstall from Settings > Apps if unused.'))
+    }
+
+    return $items.ToArray()
+}
+
+function Show-SpaceReport {
+    param([int]$Seconds = 10, [switch]$NoHeader)
+    if ($Script:NonInteractive -and $Seconds -gt 3) { $Seconds = 3 }
+    if ($NoHeader) { Write-Host ""; Pink "  Where did my disk space go?" }
+    else { Section "Where did my disk space go?" }
+    if ($Script:Sys -and $Script:Sys.DiskSizeGB) {
+        Write-Host ("  Windows drive ({0}): {1} GB free of {2} GB" -f $env:SystemDrive, $Script:Sys.DiskFreeGB, $Script:Sys.DiskSizeGB) -ForegroundColor Gray
+    }
+    Write-Host "  Measuring... (up to $Seconds seconds per folder)" -ForegroundColor Gray
+    $items = @()
+    try { $items = @(Get-SpaceReport -Seconds $Seconds | Where-Object { $_.Bytes -ge 100MB } | Sort-Object Bytes -Descending) }
+    catch { Warn "Couldn't measure disk space: $($_.Exception.Message)"; return }
+    if ($items.Count -eq 0) { Info "Nothing big found."; return }
+    Write-Host ""
+    foreach ($i in $items) {
+        $size = Format-Size $i.Bytes
+        if ($i.Capped) { $size = "more than $size" }
+        Write-Host ("   {0,-52} {1,18}" -f (Get-Short $i.Name 52), $size) -ForegroundColor White
+        if ($i.Advice) { Write-Host "      $($i.Advice)" -ForegroundColor DarkGray }
+    }
+    Write-Host ""
+    Info "Program sizes are what each installer reports; games can show up both as a program and in their game library."
+    if (Test-WindowsOldExists) { Info "Lerxna can remove Windows.old for you: choose 'Remove Windows.old' in the menu." }
+}
+
+# Removes the previous Windows version (Windows.old) with Disk Cleanup
+function Invoke-RemoveWindowsOld {
+    Section "Remove Windows.old"
+    $cleanmgr = "$env:SystemRoot\System32\cleanmgr.exe"
+    $handler  = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches\Previous Installations'
+    if (-not (Test-WindowsOldExists)) { Info "There's no Windows.old folder on this PC - nothing to remove."; return }
+    if (-not (Test-FileExists $cleanmgr) -or -not (Test-RegKey $handler)) {
+        Warn "Disk Cleanup isn't available on this PC. Use Settings > System > Storage > Temporary files > 'Previous Windows installation(s)' instead."
+        return
+    }
+    $size = Get-FolderSizeCapped @($Script:WindowsOldPath) 10
+    $sizeText = Format-Size $size.Bytes
+    if ($size.Capped) { $sizeText = "more than $sizeText" }
+    Info "Windows.old is using $sizeText."
+
+    if ($Script:Preview) {
+        $Script:PreviewLog.Add("")
+        $Script:PreviewLog.Add("== Remove Windows.old ==")
+    } elseif (-not (Ask "Remove Windows.old? ($sizeText)" 'CAUTION' "You can't go back to your previous Windows version after this")) {
+        Skip 'Remove Windows.old'
+        return
+    }
+
+    Start-TweakRecord 'Remove Windows.old'
+    try {
+        Set-Reg $handler 'StateFlags0042' 2
+        if (-not $Script:Preview) { Pink "     Running Disk Cleanup, this can take several minutes..." }
+        Invoke-Step "Remove Windows.old with Disk Cleanup (you can no longer go back to your previous Windows version)" {
+            Start-Process "$env:SystemRoot\System32\cleanmgr.exe" '/sagerun:42' -Wait -ErrorAction Stop
+        }
+        if ($Script:Preview) { Save-PreviewReport; return }
+        if (Test-WindowsOldExists) {
+            Warn "Disk Cleanup finished, but Windows.old is still there (some files are removed after a restart)."
+        } else {
+            Done "Windows.old removed - freed about $sizeText."
+        }
+        $Script:Applied.Add('Remove Windows.old')
+    } catch {
+        Warn "Removing Windows.old failed: $($_.Exception.Message)"
+        $Script:Failed.Add('Remove Windows.old')
+    } finally {
+        $Script:CurrentRecord = $null
+    }
+}
+
+# Tests: read-only checks, plus (with -RoundTrip) apply/undo of the Storage Sense tweak
+function Test-SpaceReport {
+    param([switch]$RoundTrip)
+    $fails = 0
+
+    # Time cap: 0 seconds must stop straight away and say so
+    try {
+        $r = Get-FolderSizeCapped @($env:windir) 0
+        $ok = ($r.Capped -eq $true) -and ($r.Bytes -is [double])
+        Write-TestResult $ok "Space report: folder measuring stops at the time limit"
+        if (-not $ok) { $fails++ }
+        $r = Get-FolderSizeCapped @("$env:SystemDrive\LerxnaNoSuchFolder_12345") 3
+        $ok = ($r.Capped -eq $false) -and ([double]$r.Bytes -eq 0)
+        Write-TestResult $ok "Space report: a missing folder measures 0 bytes"
+        if (-not $ok) { $fails++ }
+    } catch { Write-TestResult $false "Space report: folder measuring threw: $($_.Exception.Message)"; $fails++ }
+
+    # Whole report with a 3-second cap per folder
+    try {
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $report = @(Get-SpaceReport -Seconds 3)
+        $sw.Stop()
+        $bad = @($report | Where-Object { -not ($_.Bytes -is [double]) -or -not $_.Name -or ($null -eq $_.Capped) })
+        $ok = ($report.Count -ge 1) -and ($bad.Count -eq 0)
+        Write-TestResult $ok ("Space report: {0} item(s) with numeric sizes in {1:N1} s" -f $report.Count, $sw.Elapsed.TotalSeconds)
+        if (-not $ok) { $fails++ }
+    } catch { Write-TestResult $false "Space report threw: $($_.Exception.Message)"; $fails++ }
+
+    # Steam libraryfolders.vdf parsing
+    try {
+        $vdf = @(
+            '"libraryfolders"'
+            '{'
+            "`t" + '"0"'
+            "`t{"
+            "`t`t" + '"path"' + "`t`t" + '"C:\\Program Files (x86)\\Steam"'
+            "`t`t" + '"label"' + "`t`t" + '""'
+            "`t}"
+            "`t" + '"1"'
+            "`t{"
+            "`t`t" + '"path"' + "`t`t" + '"D:\\SteamLibrary"'
+            "`t}"
+            '}'
+        ) -join "`n"
+        $libs = @(Get-SteamLibraryPaths $vdf)
+        $ok = ($libs.Count -eq 2) -and ($libs[0] -eq 'C:\Program Files (x86)\Steam') -and ($libs[1] -eq 'D:\SteamLibrary')
+        Write-TestResult $ok "Space report: Steam library list parsed ($($libs -join '; '))"
+        if (-not $ok) { $fails++ }
+        $ok = (@(Get-SteamLibraryPaths '')).Count -eq 0
+        Write-TestResult $ok "Space report: empty Steam library file gives no libraries"
+        if (-not $ok) { $fails++ }
+    } catch { Write-TestResult $false "Space report: Steam parsing threw: $($_.Exception.Message)"; $fails++ }
+
+    if ($RoundTrip) {
+        $title = 'Automatic cleanup (Storage Sense)'
+        $sp = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy'
+        $rec = $null
+        $undone = $false
+        try {
+            if (-not $Script:Tweaks -and $Script:Sys) { Initialize-Tweaks }
+            $t = @($Script:Tweaks | Where-Object { $_.Title -eq $title }) | Select-Object -First 1
+            if (-not $t) { throw "tweak '$title' not found" }
+            if (@(Get-TweakJournal | Where-Object { $_.Title -eq $title }).Count -gt 0) {
+                # Don't touch a real undo record the user has for this tweak
+                Write-TestResult $true "Storage Sense round trip skipped (the undo journal already has this tweak)"
+            } else {
+                Start-TweakRecord $title
+                $rec = $Script:CurrentRecord
+                & $t.Action | Out-Null
+                $rec = $Script:CurrentRecord
+                $Script:CurrentRecord = $null
+                $on = Get-RegValue $sp '01'
+                $ok = ($null -ne $on) -and ([int]$on -eq 1)
+                Write-TestResult $ok "Storage Sense: turned on ('01' = 1)"
+                if (-not $ok) { $fails++ }
+                if ($rec) {
+                    $changes = @($rec.Changes | Where-Object { $_ })
+                    $undoFails = [int](Undo-TweakRecord $rec)
+                    $undone = $true
+                    $ok = ($undoFails -eq 0)
+                    Write-TestResult $ok "Storage Sense: undo ran without errors"
+                    if (-not $ok) { $fails++ }
+                    foreach ($c in $changes) {
+                        $ok = [bool](Test-ChangeRestored $c)
+                        Write-TestResult $ok "Storage Sense restored: $(Get-ChangeDescription $c)"
+                        if (-not $ok) { $fails++ }
+                    }
+                } else {
+                    Write-TestResult $false "Storage Sense: no undo record was started"
+                    $fails++
+                }
+            }
+        } catch {
+            Write-TestResult $false "Storage Sense round trip threw: $($_.Exception.Message)"
+            $fails++
+        } finally {
+            $Script:CurrentRecord = $null
+            if ($rec -and -not $undone) { try { Undo-TweakRecord $rec | Out-Null } catch {} }
+        }
+    }
+
+    return [int]$fails
+}
+
+# ============================================================
 # SELF-TEST (run by GitHub Actions on a real Windows machine)
 #   -SelfTest              : scan + preview every tweak, change nothing
 #   -SelfTest -RoundTrip   : also APPLY every tweak, UNDO it, and check
@@ -5471,6 +5831,7 @@ function Invoke-SelfTest {
     $failures += [int](Test-CrashReport)
     $failures += [int](Test-TweakDrift -RoundTrip:$RoundTrip)
     $failures += [int](Test-AppUpdates)
+    $failures += [int](Test-SpaceReport -RoundTrip:$RoundTrip)
 
     Write-Host ""
     if ($failures -eq 0) { Write-Host "SELF-TEST PASSED" -ForegroundColor Green; return 0 }
