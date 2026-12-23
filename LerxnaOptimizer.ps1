@@ -1540,6 +1540,10 @@ function Get-HealthChecks {
         }
     } catch { Write-Log "HEALTH memory integrity check failed: $($_.Exception.Message)" }
 
+    # ---- Crashes and freezes in the last 30 days (details: PC check-up > Crash report) ----
+    try { foreach ($c in @(Get-CrashHealthChecks)) { if ($c) { $results.Add($c) } } }
+    catch { Write-Log "HEALTH crash check failed: $($_.Exception.Message)" }
+
     return $results
 }
 
@@ -4202,6 +4206,376 @@ function Test-PerfSnapshot {
 }
 
 # ============================================================
+# CRASH AND FREEZE REPORT (read-only)
+# Plain-English summary of blue screens, sudden shutdowns, GPU
+# driver resets, hardware errors and app crashes in the last 30
+# days. Reads the event logs only - changes nothing.
+# Event text is localized, so everything is read from the event
+# Properties / XML (only the hex stop code is matched in text).
+# ============================================================
+$Script:CrashDays = 30
+$Script:LastCrashReportFile = $null
+
+# Get-WinEvent throws when nothing matches ("No events were found"), so never let it escape
+function Get-CrashEvents {
+    param([hashtable]$Filter)
+    try {
+        return @(Get-WinEvent -FilterHashtable $Filter -MaxEvents 200 -ErrorAction Stop)
+    } catch {
+        if ([string]$_.FullyQualifiedErrorId -notmatch 'NoMatchingEventsFound') {
+            Write-Log "CRASH query failed ($($Filter.ProviderName) / $($Filter.Id)): $($_.Exception.Message)"
+        }
+        return @()
+    }
+}
+
+# Pulls the stop code (e.g. 0x00000124) out of a bugcheck text. Returns '' if there is none.
+function Get-BugcheckCodeFromText {
+    param([string]$Text)
+    if (-not $Text) { return '' }
+    if ($Text -match '0x[0-9a-fA-F]{8}') { return [string]$Matches[0] }
+    if ($Text -match '0x[0-9a-fA-F]{1,8}\b') { return [string]$Matches[0] }
+    return ''
+}
+
+# '0x00000124' / '124' / '0x124' -> 292 (or -1 if it isn't a hex number)
+function ConvertFrom-BugcheckCode {
+    param([string]$Code)
+    $hex = ([string]$Code).Trim()
+    if ($hex -match '^0[xX]') { $hex = $hex.Substring(2) }
+    if ($hex -eq '') { return [int64]-1 }
+    $hex = $hex.TrimStart([char]'0')
+    if ($hex -eq '') { return [int64]0 }
+    if ($hex -notmatch '^[0-9a-fA-F]{1,8}$') { return [int64]-1 }
+    try { $n = [int64]([Convert]::ToUInt32($hex, 16)) } catch { return [int64]-1 }
+    # 0x1000007E, 0x1000008E... are the same stop codes with extra parameters
+    if (($n -shr 16) -eq 0x1000) { $n = $n -band 0xFFFF }
+    return $n
+}
+
+function Format-BugcheckCode {
+    param([string]$Code)
+    $n = ConvertFrom-BugcheckCode $Code
+    if ($n -lt 0) { return ([string]$Code).Trim() }
+    return ('0x{0:X8}' -f $n)
+}
+
+# What a stop code usually means, in plain English
+function Get-BugcheckAdvice {
+    param([string]$Code)
+    $n = ConvertFrom-BugcheckCode $Code
+    switch ($n) {
+        0x116 { return 'GPU driver or GPU overclock - update or clean-reinstall the graphics driver' }
+        0x117 { return 'GPU driver or GPU overclock - update or clean-reinstall the graphics driver' }
+        0x124 { return 'Hardware: temperatures, overclock or XMP/EXPO - try turning XMP off' }
+        0x1A  { return 'RAM - run Windows Memory Diagnostic, try XMP/EXPO off' }
+        0x50  { return 'RAM - run Windows Memory Diagnostic, try XMP/EXPO off' }
+        0x133 { return 'A driver or SSD firmware' }
+        0xEF  { return 'Windows system files - run the SFC repair in the menu' }
+        0x9F  { return 'A driver and sleep/power' }
+        0xA   { return 'A driver - update chipset and GPU drivers' }
+        0xD1  { return 'A driver - update chipset and GPU drivers' }
+        0x7E  { return 'A driver - update chipset and GPU drivers' }
+        0x3B  { return 'A driver - update chipset and GPU drivers' }
+    }
+    $shown = ([string]$Code).Trim()
+    if (-not $shown) { $shown = '(unknown)' }
+    elseif ($n -ge 0) { $shown = Format-BugcheckCode $Code }
+    return "Look up stop code $shown online"
+}
+
+# Collects everything. -SkipStability leaves out the (slower) reliability score.
+function Get-CrashReport {
+    param([switch]$SkipStability)
+    $since = (Get-Date).AddDays(-$Script:CrashDays)
+
+    # ---- Blue screens ----
+    $bsod = New-Object System.Collections.Generic.List[object]
+    foreach ($e in @(Get-CrashEvents @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WER-SystemErrorReporting'; Id = 1001; StartTime = $since })) {
+        $code = ''
+        try {
+            if ($e.Properties -and $e.Properties.Count -gt 0) { $code = Get-BugcheckCodeFromText ([string]$e.Properties[0].Value) }
+        } catch {}
+        if (-not $code) { try { $code = Get-BugcheckCodeFromText ([string]$e.Message) } catch {} }
+        $shown = ''
+        if ($code) { $shown = Format-BugcheckCode $code }
+        $bsod.Add([pscustomobject]@{ Date = $e.TimeCreated; Code = $shown; Advice = (Get-BugcheckAdvice $shown) })
+    }
+
+    # ---- Crash dump files ----
+    $dumps = @(Get-ChildItem -Path "$env:SystemRoot\Minidump\*.dmp" -ErrorAction SilentlyContinue)
+    $newestDump = $null
+    if ($dumps.Count) { $newestDump = ($dumps | Sort-Object LastWriteTime -Descending | Select-Object -First 1).LastWriteTime }
+
+    # ---- Sudden shutdowns (Kernel-Power 41) ----
+    $shutdowns = 0; $powerLoss = 0
+    foreach ($e in @(Get-CrashEvents @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Power'; Id = 41; StartTime = $since })) {
+        $shutdowns++
+        $bc = $null
+        try {
+            $x = [xml]$e.ToXml()
+            foreach ($d in @($x.Event.EventData.Data)) {
+                if ($d -is [System.Xml.XmlElement] -and $d.GetAttribute('Name') -eq 'BugcheckCode') { $bc = [string]$d.InnerText }
+            }
+        } catch {}
+        if ($null -eq $bc) { try { $bc = [string]$e.Properties[0].Value } catch {} }
+        $num = [int64]0
+        if ($null -ne $bc -and [int64]::TryParse(([string]$bc).Trim(), [ref]$num) -and $num -eq 0) { $powerLoss++ }
+    }
+
+    # ---- GPU driver resets ----
+    $gpuResets = @(Get-CrashEvents @{ LogName = 'System'; ProviderName = 'Display'; Id = 4101; StartTime = $since }).Count
+
+    # ---- Hardware errors (WHEA) ----
+    $wheaFatal = 0; $wheaCorrected = 0
+    foreach ($e in @(Get-CrashEvents @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WHEA-Logger'; StartTime = $since })) {
+        if ($e.Id -eq 1 -or $e.Id -eq 18) { $wheaFatal++ } else { $wheaCorrected++ }
+    }
+
+    # ---- App crashes and freezes ----
+    $apps = @{}
+    $kinds = @(
+        @{ Provider = 'Application Error'; Id = 1000; Field = 'Crashes' }
+        @{ Provider = 'Application Hang';  Id = 1002; Field = 'Hangs' }
+    )
+    foreach ($k in $kinds) {
+        foreach ($e in @(Get-CrashEvents @{ LogName = 'Application'; ProviderName = $k.Provider; Id = $k.Id; StartTime = $since })) {
+            $name = ''
+            try { $name = ([string]$e.Properties[0].Value).Trim() } catch {}
+            if (-not $name) { $name = '(unknown app)' }
+            $key = $name.ToLower()
+            if (-not $apps.ContainsKey($key)) { $apps[$key] = [pscustomobject]@{ Name = $name; Crashes = 0; Hangs = 0 } }
+            $apps[$key].($k.Field) = $apps[$key].($k.Field) + 1
+        }
+    }
+    $topApps = @($apps.Values | Sort-Object -Property @{ Expression = { $_.Crashes + $_.Hangs }; Descending = $true }, Name | Select-Object -First 5)
+
+    # ---- Reliability score (1-10, from Reliability Monitor) ----
+    $stability = $null
+    if (-not $SkipStability) {
+        try {
+            $m = @(Get-CimSafe 'Win32_ReliabilityStabilityMetrics' | Where-Object { $_ -and $null -ne $_.SystemStabilityIndex } | Sort-Object TimeGenerated | Select-Object -Last 1)
+            if ($m.Count) { $stability = [math]::Round([double]$m[0].SystemStabilityIndex, 1) }
+        } catch { Write-Log "CRASH stability index failed: $($_.Exception.Message)" }
+    }
+
+    return [pscustomobject]@{
+        Days                = [int]$Script:CrashDays
+        BlueScreenCount     = [int]$bsod.Count
+        BlueScreens         = $bsod.ToArray()
+        MinidumpCount       = [int]$dumps.Count
+        MinidumpNewest      = $newestDump
+        UnexpectedShutdowns = [int]$shutdowns
+        PowerLossOrFreeze   = [int]$powerLoss
+        GpuDriverResets     = [int]$gpuResets
+        WheaFatal           = [int]$wheaFatal
+        WheaCorrected       = [int]$wheaCorrected
+        TopCrashingApps     = $topApps
+        StabilityIndex      = $stability
+    }
+}
+
+# Short lines for the PC report's health checks (nothing when all is clear)
+function Get-CrashHealthChecks {
+    $results = New-Object System.Collections.Generic.List[object]
+    try {
+        $r = Get-CrashReport -SkipStability
+        $where = 'see PC check-up > Crash and freeze report'
+        if ($r.BlueScreenCount -gt 0) {
+            $results.Add([pscustomobject]@{ Status = 'WARN'; Text = "$($r.BlueScreenCount) blue screen(s) in the last $($r.Days) days - $where" })
+        }
+        if ($r.PowerLossOrFreeze -ge 2) {
+            $results.Add([pscustomobject]@{ Status = 'WARN'; Text = "The PC lost power or froze hard $($r.PowerLossOrFreeze) times in the last $($r.Days) days - $where" })
+        }
+        if ($r.WheaFatal -gt 0) {
+            $results.Add([pscustomobject]@{ Status = 'WARN'; Text = "$($r.WheaFatal) fatal hardware error(s) in the last $($r.Days) days - $where" })
+        }
+        if ($r.GpuDriverResets -gt 0) {
+            $results.Add([pscustomobject]@{ Status = 'INFO'; Text = "The graphics driver reset $($r.GpuDriverResets) time(s) in the last $($r.Days) days - $where" })
+        }
+    } catch { Write-Log "HEALTH crash check failed: $($_.Exception.Message)" }
+    return $results.ToArray()
+}
+
+function Show-CrashReport {
+    Section "Crash and freeze report (last $($Script:CrashDays) days)"
+    Write-Host "   Reading the Windows event logs (nothing is changed)..." -ForegroundColor Gray
+    $r = Get-CrashReport
+
+    $lines = New-Object System.Collections.Generic.List[object]
+    $add = { param($Status, $Text) $lines.Add([pscustomobject]@{ Status = $Status; Text = $Text }) }
+    $days = $r.Days
+
+    # ---- Blue screens ----
+    & $add 'HEAD' 'Blue screens'
+    if ($r.BlueScreenCount -eq 0) {
+        & $add 'OK' "No blue screens in the last $days days"
+    } else {
+        & $add 'WARN' "$($r.BlueScreenCount) blue screen(s) in the last $days days:"
+        foreach ($b in @($r.BlueScreens | Select-Object -First 10)) {
+            $when = ''
+            if ($b.Date -is [datetime]) { $when = $b.Date.ToString('yyyy-MM-dd HH:mm') }
+            $code = $b.Code
+            if (-not $code) { $code = '(stop code not recorded)' }
+            & $add 'INFO' "  $when  stop code $code - likely cause: $($b.Advice)"
+        }
+        if ($r.BlueScreenCount -gt 10) { & $add 'INFO' "  ...and $($r.BlueScreenCount - 10) more" }
+    }
+    if ($r.MinidumpCount -gt 0) {
+        $newest = ''
+        if ($r.MinidumpNewest -is [datetime]) { $newest = " (newest: $($r.MinidumpNewest.ToString('yyyy-MM-dd HH:mm')))" }
+        & $add 'INFO' "$($r.MinidumpCount) crash dump file(s) in $env:SystemRoot\Minidump$newest - useful if you ask for help online"
+    }
+
+    # ---- Sudden shutdowns ----
+    & $add 'HEAD' 'Sudden shutdowns and hard freezes'
+    if ($r.UnexpectedShutdowns -eq 0) {
+        & $add 'OK' "No unexpected shutdowns in the last $days days"
+    } else {
+        $st = 'INFO'
+        if ($r.PowerLossOrFreeze -ge 2) { $st = 'WARN' }
+        & $add $st "$($r.UnexpectedShutdowns) time(s) Windows didn't shut down cleanly"
+        if ($r.PowerLossOrFreeze -gt 0) {
+            & $add $st "  $($r.PowerLossOrFreeze) of them without a blue screen: the PC lost power or froze hard (or was held off with the power button)"
+            & $add 'INFO' "  If you didn't cut the power yourself: check temperatures, the power supply and cables, and undo any overclock / XMP"
+        }
+    }
+
+    # ---- GPU driver resets ----
+    & $add 'HEAD' 'Graphics driver'
+    if ($r.GpuDriverResets -eq 0) {
+        & $add 'OK' "No graphics driver resets in the last $days days"
+    } else {
+        & $add 'WARN' "The graphics driver stopped responding and recovered $($r.GpuDriverResets) time(s) (screen went black for a moment)"
+        & $add 'INFO' "  Update or clean-reinstall the graphics driver and remove any GPU overclock"
+    }
+
+    # ---- Hardware errors ----
+    & $add 'HEAD' 'Hardware errors (CPU / RAM / PCIe)'
+    if ($r.WheaFatal -eq 0 -and $r.WheaCorrected -eq 0) {
+        & $add 'OK' "No hardware errors reported in the last $days days"
+    }
+    if ($r.WheaFatal -gt 0) {
+        & $add 'WARN' "$($r.WheaFatal) fatal hardware error(s) - check temperatures, turn off overclocks and XMP/EXPO, reseat the RAM and graphics card"
+    }
+    if ($r.WheaCorrected -gt 0) {
+        & $add 'INFO' "$($r.WheaCorrected) corrected hardware error(s) - Windows fixed them, but many of them can mean an unstable overclock / XMP or a PCIe device problem"
+    }
+
+    # ---- Apps ----
+    & $add 'HEAD' 'Apps that crashed or froze'
+    $apps = @($r.TopCrashingApps)
+    if ($apps.Count -eq 0) {
+        & $add 'OK' "No app crashes or freezes logged in the last $days days"
+    } else {
+        foreach ($a in $apps) {
+            & $add 'INFO' ("  {0} - {1} crash(es), {2} freeze(s)" -f $a.Name, $a.Crashes, $a.Hangs)
+        }
+        & $add 'INFO' "  Updating or reinstalling an app that crashes a lot usually fixes it"
+    }
+
+    # ---- Reliability score ----
+    & $add 'HEAD' 'Reliability score'
+    if ($null -eq $r.StabilityIndex) {
+        & $add 'INFO' "Not available on this PC (Windows isn't recording it)"
+    } else {
+        $st = 'WARN'
+        if ($r.StabilityIndex -ge 8) { $st = 'OK' } elseif ($r.StabilityIndex -ge 5) { $st = 'INFO' }
+        & $add $st "$($r.StabilityIndex) out of 10 (Windows' own rating) - for details type 'perfmon /rel' in the Start menu"
+    }
+
+    # ---- Print ----
+    $outLines = New-Object System.Collections.Generic.List[string]
+    foreach ($l in $lines) {
+        switch ($l.Status) {
+            'HEAD' { Write-Host ""; Write-Host "   $($l.Text)" -ForegroundColor White; $outLines.Add(''); $outLines.Add($l.Text) }
+            'OK'   { Write-Host "   [OK] $($l.Text)" -ForegroundColor Green;  $outLines.Add("[OK] $($l.Text)") }
+            'WARN' { Write-Host "   [!!] $($l.Text)" -ForegroundColor Yellow; $outLines.Add("[!!] $($l.Text)") }
+            default { Write-Host "        $($l.Text)" -ForegroundColor Gray; $outLines.Add("     $($l.Text)") }
+        }
+    }
+    Write-Log "Crash report: $($r.BlueScreenCount) blue screen(s), $($r.UnexpectedShutdowns) unexpected shutdown(s), $($r.GpuDriverResets) GPU reset(s), $($r.WheaFatal) fatal / $($r.WheaCorrected) corrected hardware error(s)"
+
+    # ---- Save ----
+    $file = Join-Path $Script:DataDir ("crash_report_{0}.txt" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
+    $header = @(
+        "Lerxna Optimizer v$($Script:Version) - crash and freeze report ($(Get-Date -Format 'yyyy-MM-dd HH:mm'))"
+        "Covers the last $days days. Read from the Windows event logs; nothing was changed."
+    )
+    try {
+        Set-Content -LiteralPath $file -Value (@($header) + @($outLines)) -Encoding UTF8 -ErrorAction Stop
+        $Script:LastCrashReportFile = $file
+        Write-Host ""
+        Done "Report saved to: $file"
+    } catch { Write-Log "CRASH report could not be saved: $($_.Exception.Message)" }
+
+    # ---- Follow-up suggestions ----
+    $codes = @($r.BlueScreens | ForEach-Object { ConvertFrom-BugcheckCode $_.Code })
+    $memorySeen = @($codes | Where-Object { $_ -eq 0x1A -or $_ -eq 0x50 -or $_ -eq 0x124 }).Count -gt 0
+    $sfcSeen    = @($codes | Where-Object { $_ -eq 0xEF }).Count -gt 0
+    if ($sfcSeen) {
+        Info "Stop code 0xEF usually means damaged Windows system files: run the SFC repair in main menu option 4 (Clean junk files / repair Windows)."
+    }
+    if ($memorySeen) {
+        if ($Script:Preview) {
+            Info "(Preview) Would offer to open Windows Memory Diagnostic to test your RAM."
+        } elseif (-not $Script:NonInteractive) {
+            if (Ask 'Open Windows Memory Diagnostic now? (it restarts the PC to test RAM - you choose when)' 'CHOICE' 'This only opens the tool. It asks whether to restart now or check on the next restart.') {
+                try { Start-Process -FilePath 'mdsched.exe' -ErrorAction Stop; Done 'Opened Windows Memory Diagnostic' }
+                catch { Warn "Couldn't open Windows Memory Diagnostic: $($_.Exception.Message)" }
+            }
+        }
+    }
+}
+
+# Automated checks for the self-test (read-only). Returns the number of failures.
+function Test-CrashReport {
+    $fails = 0
+    $check = {
+        param([string]$Name, [scriptblock]$Block)
+        $ok = $false
+        try { $ok = [bool](& $Block) } catch { $Name = "$Name ($($_.Exception.Message))" }
+        Write-TestResult $ok "Crash report: $Name"
+        if ($ok) { return 0 } else { return 1 }
+    }
+
+    $fails += & $check 'Get-CrashReport returns numeric counts' {
+        $r = Get-CrashReport
+        if ($null -eq $r) { throw 'returned nothing' }
+        foreach ($p in 'BlueScreenCount','MinidumpCount','UnexpectedShutdowns','PowerLossOrFreeze','GpuDriverResets','WheaFatal','WheaCorrected') {
+            if ($r.$p -isnot [int]) { throw "$p is not a number" }
+        }
+        if (@($r.BlueScreens).Count -ne $r.BlueScreenCount) { throw 'blue screen list does not match its count' }
+        if (@($r.TopCrashingApps).Count -gt 5) { throw 'more than 5 top apps' }
+        Write-Host ("         {0} blue screen(s), {1} unexpected shutdown(s), {2} GPU reset(s), {3}/{4} fatal/corrected hardware error(s), stability {5}" -f $r.BlueScreenCount, $r.UnexpectedShutdowns, $r.GpuDriverResets, $r.WheaFatal, $r.WheaCorrected, $r.StabilityIndex)
+        $true
+    }
+    $fails += & $check "advice for 0x00000116 mentions GPU"      { (Get-BugcheckAdvice '0x00000116') -match 'GPU' }
+    $fails += & $check "advice for 0x00000124 mentions Hardware" { (Get-BugcheckAdvice '0x00000124') -match 'Hardware' }
+    $fails += & $check "advice for 0x1a mentions RAM"            { (Get-BugcheckAdvice '0x1a') -match 'RAM' }
+    $fails += & $check "advice for 0x1000007E mentions driver"   { (Get-BugcheckAdvice '0x1000007E') -match 'driver' }
+    $fails += & $check "advice for an unknown code says look up" { (Get-BugcheckAdvice '0x000000C5') -match 'Look up stop code 0x000000C5' }
+    $fails += & $check "stop code read from bugcheck text" {
+        (Get-BugcheckCodeFromText 'The computer has rebooted from a bugcheck.  The bugcheck was: 0x00000124 (0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000).') -eq '0x00000124'
+    }
+    $fails += & $check "no stop code in plain text gives ''"     { (Get-BugcheckCodeFromText 'no code here') -eq '' }
+    $fails += & $check 'Get-CrashHealthChecks runs' {
+        $h = @(Get-CrashHealthChecks)
+        foreach ($c in $h) { if (@('OK','WARN','INFO') -notcontains $c.Status -or -not $c.Text) { throw "bad item: $($c.Status) $($c.Text)" } }
+        $true
+    }
+    $fails += & $check 'Show-CrashReport runs and saves a report' {
+        $Script:LastCrashReportFile = $null
+        Show-CrashReport | Out-Null
+        $f = $Script:LastCrashReportFile
+        if (-not $f -or -not (Test-Path -LiteralPath $f)) { throw 'no report file was saved' }
+        Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+        $true
+    }
+    return [int]$fails
+}
+
+# ============================================================
 # SELF-TEST (run by GitHub Actions on a real Windows machine)
 #   -SelfTest              : scan + preview every tweak, change nothing
 #   -SelfTest -RoundTrip   : also APPLY every tweak, UNDO it, and check
@@ -4343,6 +4717,7 @@ function Invoke-SelfTest {
     $failures += [int](Test-GpuPreference -RoundTrip:$RoundTrip)
     $failures += [int](Test-HealthChecks)
     $failures += [int](Test-PerfSnapshot)
+    $failures += [int](Test-CrashReport)
 
     Write-Host ""
     if ($failures -eq 0) { Write-Host "SELF-TEST PASSED" -ForegroundColor Green; return 0 }
