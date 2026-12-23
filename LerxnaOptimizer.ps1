@@ -1631,6 +1631,10 @@ function Get-HealthChecks {
         }
     } catch { Write-Log "HEALTH memory integrity check failed: $($_.Exception.Message)" }
 
+    # ---- Display running below its refresh rate (report only) ----
+    try { foreach ($r in @(Get-DisplayHealthChecks)) { if ($r) { $results.Add($r) } } }
+    catch { Write-Log "HEALTH display check failed: $($_.Exception.Message)" }
+
     # ---- Crashes and freezes in the last 30 days (details: PC check-up > Crash report) ----
     try { foreach ($c in @(Get-CrashHealthChecks)) { if ($c) { $results.Add($c) } } }
     catch { Write-Log "HEALTH crash check failed: $($_.Exception.Message)" }
@@ -6694,6 +6698,353 @@ function Remove-WingetJournalRecord {
 }
 
 # ============================================================
+# DISPLAY REFRESH RATE CHECK (read-only)
+#   "Your 144 Hz monitor is running at 60 Hz" - the most common free
+#   smoothness loss for gamers. Reads the current display mode and the
+#   list of modes the driver offers (user32 EnumDisplaySettings).
+#   Never changes the display mode - it only tells the user where to fix it.
+# ============================================================
+$Script:DisplayInfoSource = @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+namespace Lerxna
+{
+    public class DisplayModeInfo
+    {
+        public string Adapter;
+        public string AdapterName;
+        public string Monitor;
+        public int StateFlags;
+        public int CurW;
+        public int CurH;
+        public int CurHz;
+        public int MaxHzAtCurRes;
+        public int MaxW;
+        public int MaxH;
+    }
+
+    public static class DisplayInfo
+    {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct DISPLAY_DEVICE
+        {
+            public int cb;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]  public string DeviceName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString;
+            public int StateFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct POINTL
+        {
+            public int x;
+            public int y;
+        }
+
+        // DEVMODEW, display-device variant of the first union (220 bytes)
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct DEVMODE
+        {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+            public short dmSpecVersion;
+            public short dmDriverVersion;
+            public short dmSize;
+            public short dmDriverExtra;
+            public int dmFields;
+            public POINTL dmPosition;
+            public int dmDisplayOrientation;
+            public int dmDisplayFixedOutput;
+            public short dmColor;
+            public short dmDuplex;
+            public short dmYResolution;
+            public short dmTTOption;
+            public short dmCollate;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+            public short dmLogPixels;
+            public int dmBitsPerPel;
+            public int dmPelsWidth;
+            public int dmPelsHeight;
+            public int dmDisplayFlags;
+            public int dmDisplayFrequency;
+            public int dmICMMethod;
+            public int dmICMIntent;
+            public int dmMediaType;
+            public int dmDitherType;
+            public int dmReserved1;
+            public int dmReserved2;
+            public int dmPanningWidth;
+            public int dmPanningHeight;
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "EnumDisplayDevicesW")]
+        public static extern bool EnumDisplayDevices(string lpDevice, uint iDevNum, ref DISPLAY_DEVICE lpDisplayDevice, uint dwFlags);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "EnumDisplaySettingsW")]
+        public static extern bool EnumDisplaySettings(string lpszDeviceName, int iModeNum, ref DEVMODE lpDevMode);
+
+        const int ENUM_CURRENT_SETTINGS = -1;
+        const int ATTACHED_TO_DESKTOP = 0x1;
+        const int MIRRORING_DRIVER = 0x8;
+        const int DM_INTERLACED = 0x2;
+
+        static DEVMODE NewMode()
+        {
+            DEVMODE dm = new DEVMODE();
+            dm.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+            dm.dmDriverExtra = 0;
+            return dm;
+        }
+
+        public static DisplayModeInfo[] Query()
+        {
+            List<DisplayModeInfo> result = new List<DisplayModeInfo>();
+            for (uint a = 0; a < 64; a++)
+            {
+                DISPLAY_DEVICE ad = new DISPLAY_DEVICE();
+                ad.cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE));
+                if (!EnumDisplayDevices(null, a, ref ad, 0)) break;
+                if ((ad.StateFlags & ATTACHED_TO_DESKTOP) == 0) continue;
+                if ((ad.StateFlags & MIRRORING_DRIVER) != 0) continue;
+
+                DEVMODE cur = NewMode();
+                if (!EnumDisplaySettings(ad.DeviceName, ENUM_CURRENT_SETTINGS, ref cur)) continue;
+
+                DisplayModeInfo info = new DisplayModeInfo();
+                info.Adapter = ad.DeviceString;
+                info.AdapterName = ad.DeviceName;
+                info.StateFlags = ad.StateFlags;
+                info.CurW = cur.dmPelsWidth;
+                info.CurH = cur.dmPelsHeight;
+                info.CurHz = cur.dmDisplayFrequency;
+                info.MaxHzAtCurRes = cur.dmDisplayFrequency;
+                info.MaxW = cur.dmPelsWidth;
+                info.MaxH = cur.dmPelsHeight;
+
+                DISPLAY_DEVICE mon = new DISPLAY_DEVICE();
+                mon.cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE));
+                if (EnumDisplayDevices(ad.DeviceName, 0, ref mon, 0)) info.Monitor = mon.DeviceString;
+
+                long maxPixels = (long)info.MaxW * (long)info.MaxH;
+                for (int i = 0; i < 100000; i++)
+                {
+                    DEVMODE m = NewMode();
+                    if (!EnumDisplaySettings(ad.DeviceName, i, ref m)) break;
+                    if ((m.dmDisplayFlags & DM_INTERLACED) != 0) continue;
+                    bool sameRes = (m.dmPelsWidth == info.CurW && m.dmPelsHeight == info.CurH) ||
+                                   (m.dmPelsWidth == info.CurH && m.dmPelsHeight == info.CurW);
+                    if (sameRes && m.dmDisplayFrequency > info.MaxHzAtCurRes) info.MaxHzAtCurRes = m.dmDisplayFrequency;
+                    long px = (long)m.dmPelsWidth * (long)m.dmPelsHeight;
+                    if (px > maxPixels)
+                    {
+                        maxPixels = px;
+                        info.MaxW = m.dmPelsWidth;
+                        info.MaxH = m.dmPelsHeight;
+                    }
+                }
+                result.Add(info);
+            }
+            return result.ToArray();
+        }
+    }
+}
+'@
+
+# Virtual / remote display adapters: their refresh rate means nothing
+$Script:VirtualDisplayPattern = 'Remote Display|Hyper-V|Parsec|Virtual Display|Meta Virtual|Citrix|VMware SVGA|VirtualBox'
+
+# Loads the user32 helper once. Returns $true if it is available.
+function Initialize-DisplayInfoType {
+    if ('Lerxna.DisplayInfo' -as [type]) { return $true }
+    try {
+        Add-Type -TypeDefinition $Script:DisplayInfoSource -Language CSharp -ErrorAction Stop | Out-Null
+        return [bool]('Lerxna.DisplayInfo' -as [type])
+    } catch {
+        Write-Log "DISPLAY Add-Type failed: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+# Every active display with its current mode and the best mode it offers.
+# Returns an array (maybe empty) of objects: Name, Adapter, Primary, CurW, CurH,
+# CurHz, MaxHzAtCurRes, MaxW, MaxH, Fallback. Never throws.
+function Get-DisplayModes {
+    $out = New-Object System.Collections.Generic.List[object]
+    try {
+        if (Initialize-DisplayInfoType) {
+            foreach ($d in @([Lerxna.DisplayInfo]::Query())) {
+                if (-not $d) { continue }
+                $name = [string]$d.Monitor
+                if (-not $name -or -not $name.Trim()) { $name = [string]$d.AdapterName }
+                $out.Add([pscustomobject]@{
+                    Name          = $name.Trim()
+                    Adapter       = ([string]$d.Adapter).Trim()
+                    Primary       = [bool]($d.StateFlags -band 0x4)
+                    CurW          = [int]$d.CurW
+                    CurH          = [int]$d.CurH
+                    CurHz         = [int]$d.CurHz
+                    MaxHzAtCurRes = [int]$d.MaxHzAtCurRes
+                    MaxW          = [int]$d.MaxW
+                    MaxH          = [int]$d.MaxH
+                    Fallback      = $false
+                }) | Out-Null
+            }
+        } else {
+            # No user32 helper: report the current mode only, no "supports more" advice
+            foreach ($vc in @(Get-CimSafe 'Win32_VideoController' | Where-Object { $_ })) {
+                if (-not $vc.CurrentRefreshRate -or [int]$vc.CurrentRefreshRate -le 1) { continue }
+                $w = 0; $h = 0
+                if ($vc.CurrentHorizontalResolution) { $w = [int]$vc.CurrentHorizontalResolution }
+                if ($vc.CurrentVerticalResolution)   { $h = [int]$vc.CurrentVerticalResolution }
+                $out.Add([pscustomobject]@{
+                    Name          = ([string]$vc.Name).Trim()
+                    Adapter       = ([string]$vc.Name).Trim()
+                    Primary       = $false
+                    CurW          = $w
+                    CurH          = $h
+                    CurHz         = [int]$vc.CurrentRefreshRate
+                    MaxHzAtCurRes = $null
+                    MaxW          = $w
+                    MaxH          = $h
+                    Fallback      = $true
+                }) | Out-Null
+            }
+        }
+    } catch {
+        Write-Log "DISPLAY mode scan failed: $($_.Exception.Message)"
+    }
+    return , $out.ToArray()
+}
+
+# Pure: turns one display mode object into one health result.
+#   WARN  - runs well below the refresh rate it supports at this resolution
+#   INFO  - same but on battery (laptops drop to 60 Hz on purpose), or the
+#           resolution is below the panel's best
+#   OK    - running at its best
+function Get-DisplayAdvice {
+    param($Mode, [bool]$OnBattery = $false)
+    if (-not $Mode) { return $null }
+    $name  = [string]$Mode.Name
+    $curHz = 0; if ($Mode.CurHz) { $curHz = [int]$Mode.CurHz }
+    $maxHz = 0; if ($Mode.MaxHzAtCurRes) { $maxHz = [int]$Mode.MaxHzAtCurRes }
+    $curW = [int]$Mode.CurW; $curH = [int]$Mode.CurH
+    $maxW = [int]$Mode.MaxW; $maxH = [int]$Mode.MaxH
+
+    # Refresh rate: only compare modes at the current resolution. Small gaps
+    # (59 vs 60, 143 vs 144) are the same rate reported two ways.
+    if ($curHz -gt 1 -and $maxHz -ge 75 -and ($maxHz - $curHz) -ge 15) {
+        $text = "Display '$name' runs at $curHz Hz but supports $maxHz Hz at this resolution - Settings > System > Display > Advanced display > Choose a refresh rate (also check the game's own setting)"
+        if ($OnBattery) {
+            return [pscustomobject]@{ Status = 'INFO'; Text = "$text. You are on battery - laptops often drop to $curHz Hz on battery on purpose to save power." }
+        }
+        return [pscustomobject]@{ Status = 'WARN'; Text = $text }
+    }
+
+    $resText = "${curW}x${curH}"
+    if ($curW -gt 0 -and $curH -gt 0 -and ([long]$maxW * [long]$maxH) -gt ([long]$curW * [long]$curH)) {
+        return [pscustomobject]@{ Status = 'INFO'; Text = "Display '$name' runs at $resText but supports ${maxW}x${maxH} - text may look blurry (Settings > System > Display > Display resolution)" }
+    }
+
+    if ($curHz -gt 1) {
+        return [pscustomobject]@{ Status = 'OK'; Text = "Display '$name': $resText at $curHz Hz" }
+    }
+    return [pscustomobject]@{ Status = 'OK'; Text = "Display '$name': $resText" }
+}
+
+# True when running on battery power right now (Win32_Battery BatteryStatus 1 = discharging)
+function Test-OnBattery {
+    try {
+        foreach ($b in @(Get-CimSafe 'Win32_Battery' | Where-Object { $_ })) {
+            if ($b.BatteryStatus -and [int]$b.BatteryStatus -eq 1) { return $true }
+        }
+    } catch {}
+    return $false
+}
+
+# Health check items ([pscustomobject]@{ Status; Text }) for every real display.
+# Skipped in Remote Desktop sessions and for virtual / remote display adapters.
+function Get-DisplayHealthChecks {
+    $items = New-Object System.Collections.Generic.List[object]
+    try {
+        if ([string]$env:SESSIONNAME -like 'RDP*') { return , $items.ToArray() }
+        $modes = @(Get-DisplayModes)
+        if ($modes.Count -eq 0) { return , $items.ToArray() }
+        $onBattery = Test-OnBattery
+        foreach ($m in $modes) {
+            if (-not $m) { continue }
+            if ([string]$m.Name -match $Script:VirtualDisplayPattern -or [string]$m.Adapter -match $Script:VirtualDisplayPattern) { continue }
+            $r = Get-DisplayAdvice -Mode $m -OnBattery $onBattery
+            if ($r) { $items.Add($r) | Out-Null }
+        }
+    } catch {
+        Write-Log "DISPLAY health check failed: $($_.Exception.Message)"
+    }
+    return , $items.ToArray()
+}
+
+# Self-test: advice rules on made-up displays, and the real scan never throws.
+function Test-DisplayCheck {
+    $fail = 0
+    $mk = {
+        param([int]$W, [int]$H, [int]$Hz, [int]$MaxHz, [int]$MW, [int]$MH)
+        [pscustomobject]@{ Name = 'Test Monitor'; Adapter = 'Test GPU'; Primary = $true; CurW = $W; CurH = $H; CurHz = $Hz
+                           MaxHzAtCurRes = $MaxHz; MaxW = $MW; MaxH = $MH; Fallback = $false }
+    }
+    $cases = @(
+        @{ Name = '144 Hz panel at 60 Hz -> WARN';                   Mode = (& $mk 2560 1440 60 144 2560 1440);  Bat = $false; Want = 'WARN' },
+        @{ Name = '144 Hz panel at 60 Hz on battery -> INFO';        Mode = (& $mk 2560 1440 60 144 2560 1440);  Bat = $true;  Want = 'INFO' },
+        @{ Name = '4K at 60 (144 Hz only at 1080p) -> OK';           Mode = (& $mk 3840 2160 60 60 3840 2160);   Bat = $false; Want = 'OK' },
+        @{ Name = '59 vs 60 Hz -> OK';                               Mode = (& $mk 1920 1080 59 60 1920 1080);   Bat = $false; Want = 'OK' },
+        @{ Name = '143 vs 144 Hz -> OK';                             Mode = (& $mk 1920 1080 143 144 1920 1080); Bat = $false; Want = 'OK' },
+        @{ Name = '1600x900 on a 1080p panel -> INFO';               Mode = (& $mk 1600 900 60 60 1920 1080);    Bat = $false; Want = 'INFO' }
+    )
+    foreach ($c in $cases) {
+        $got = ''
+        try {
+            $r = Get-DisplayAdvice -Mode $c.Mode -OnBattery $c.Bat
+            if ($r) { $got = [string]$r.Status }
+        } catch { $got = "threw: $($_.Exception.Message)" }
+        $ok = ($got -eq $c.Want)
+        Write-TestResult $ok "Display check: $($c.Name) (got $got)"
+        if (-not $ok) { $fail++ }
+    }
+
+    try {
+        $r = Get-DisplayAdvice -Mode (& $mk 2560 1440 60 144 2560 1440) -OnBattery $false
+        $ok = ($r -and [string]$r.Text -match '60 Hz but supports 144 Hz')
+    } catch { $ok = $false }
+    Write-TestResult $ok 'Display check: warning names current and supported refresh rate'
+    if (-not $ok) { $fail++ }
+
+    try {
+        $modes = @(Get-DisplayModes)
+        Write-TestResult $true "Display check: display scan runs without throwing ($($modes.Count) display(s))"
+        foreach ($m in $modes) {
+            if ($m) { Write-Host ("         {0}: {1}x{2} at {3} Hz (max {4} Hz at this resolution, best {5}x{6})" -f $m.Name, $m.CurW, $m.CurH, $m.CurHz, $m.MaxHzAtCurRes, $m.MaxW, $m.MaxH) }
+        }
+    } catch {
+        Write-TestResult $false "Display check: display scan threw: $($_.Exception.Message)"
+        $fail++
+    }
+
+    try {
+        $items = @(Get-DisplayHealthChecks)
+        $ok = $true
+        foreach ($i in $items) { if (-not $i -or @('OK', 'INFO', 'WARN') -notcontains [string]$i.Status -or -not $i.Text) { $ok = $false } }
+        Write-TestResult $ok "Display check: health items are well-formed ($($items.Count) item(s))"
+    } catch {
+        $ok = $false
+        Write-TestResult $false "Display check: health items threw: $($_.Exception.Message)"
+    }
+    if (-not $ok) { $fail++ }
+
+    return [int]$fail
+}
+
+# ============================================================
 # SELF-TEST (run by GitHub Actions on a real Windows machine)
 #   -SelfTest              : scan + preview every tweak, change nothing
 #   -SelfTest -RoundTrip   : also APPLY every tweak, UNDO it, and check
@@ -6875,6 +7226,7 @@ function Invoke-SelfTest {
     $failures += [int](Test-RepairCategory -RoundTrip:$RoundTrip)
     $failures += [int](Test-CheckupMenu)
     $failures += [int](Test-DeviceCheck)
+    $failures += [int](Test-DisplayCheck)
 
     Write-Host ""
     if ($failures -eq 0) { Write-Host "SELF-TEST PASSED" -ForegroundColor Green; return 0 }
