@@ -1579,6 +1579,10 @@ function Get-HealthChecks {
     try { foreach ($c in @(Get-CrashHealthChecks)) { if ($c) { $results.Add($c) } } }
     catch { Write-Log "HEALTH crash check failed: $($_.Exception.Message)" }
 
+    # ---- Damage left by other optimizer / debloat tools (fixable in option 2) ----
+    try { foreach ($r in @(Get-RepairHealthChecks)) { if ($r) { $results.Add($r) } } }
+    catch { Write-Log "HEALTH repair check failed: $($_.Exception.Message)" }
+
     return $results
 }
 
@@ -1717,6 +1721,7 @@ function New-RestorePoint {
 # Reboot, Action (scriptblock)
 
 $Script:Categories = @(
+    'Fix problems found on your PC'
     'Performance'
     'Gaming'
     'Privacy & Telemetry'
@@ -1947,8 +1952,32 @@ function Initialize-Tweaks {
     if (-not $dGpuName) { $dGpuName = 'dedicated graphics card' }
     $gameNames = (@($games | Select-Object -First 8 | ForEach-Object { [System.IO.Path]::GetFileName($_) }) -join ', ')
     if ($games.Count -gt 8) { $gameNames += ", and $($games.Count - 8) more" }
+    $repair       = Get-RepairState
 
     $Script:Tweaks = @(
+        # ---------------- FIX PROBLEMS FOUND ON YOUR PC ----------------
+        # Undoes damage done by other "debloat" tools. Each one only shows
+        # up when the problem really exists on this PC.
+        @{ Cat = 'Fix problems found on your PC'; Title = 'Turn Windows Update back on'; Rec = $true; Show = [bool]$repair.WindowsUpdate
+           Q = 'Turn Windows Update back on?'
+           Note = "Something turned off Windows Update. Without it you miss security fixes and some games/Store apps won't install.$(Format-RepairFound $repair.WUDetails)"
+           Action = { Invoke-RepairWindowsUpdate } }
+
+        @{ Cat = 'Fix problems found on your PC'; Title = 'Turn Microsoft Defender back on'; Rec = $true; Show = [bool]$repair.Defender; NoRoundTrip = $true
+           Q = 'Turn Microsoft Defender (antivirus) back on?'
+           Note = "Something turned off Microsoft Defender and no other antivirus is running.`nDefender may need a restart to turn back on. If Tamper Protection blocks the change, turn it on in Windows Security.$(Format-RepairFound $repair.DefenderPolicies)"
+           Action = { Invoke-RepairDefender } }
+
+        @{ Cat = 'Fix problems found on your PC'; Title = 'Turn User Account Control back on'; Rec = $true; Reboot = $true; Show = [bool]$repair.UAC
+           Q = 'Turn User Account Control (UAC) back on?'
+           Note = "With UAC off, Store apps and many games don't start. Needs a restart.$(Format-RepairFound $repair.UACDetails)"
+           Action = { Invoke-RepairUAC } }
+
+        @{ Cat = 'Fix problems found on your PC'; Title = 'Turn essential services back on'; Caution = $true; Reboot = $true; Show = [bool]$repair.Services
+           Q = 'Turn disabled Windows services back on?'
+           Note = (Format-RepairServicesNote $repair)
+           Action = { Invoke-RepairServices } }
+
         # ---------------- PERFORMANCE ----------------
         @{ Cat = 'Performance'; Title = 'Visual effects'; Rec = $true; Explorer = $true
            Q = 'Optimize visual effects? (turns off animations, keeps thumbnails and smooth fonts)'
@@ -5687,6 +5716,387 @@ function Test-SpaceReport {
 }
 
 # ============================================================
+# REPAIR: FIX WHAT OTHER TOOLS BROKE
+# Many "debloat" scripts from videos turn off Windows Update,
+# Defender, UAC or services Windows needs. Get-RepairState finds
+# that, and the tweaks in the 'Fix problems found on your PC'
+# category turn it back on. Each one only shows up when the
+# problem really exists, so on a healthy PC the category is empty.
+# Every change goes through the change engine (Preview + Undo work).
+# ============================================================
+$Script:RepairWUKey  = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
+$Script:RepairAUKey  = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
+$Script:RepairUacKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+
+# Policy values that turn Windows Update off when set to 1
+$Script:RepairWUPolicies = @(
+    @{ K = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'; N = 'NoAutoUpdate';               L = 'automatic updates turned off by policy' }
+    @{ K = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate';    N = 'DisableWindowsUpdateAccess'; L = 'access to Windows Update blocked by policy' }
+    @{ K = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate';    N = 'SetDisableUXWUAccess';       L = 'Windows Update settings page blocked by policy' }
+)
+
+# Policy values that turn Defender off when set to 1
+$Script:RepairDefenderPolicies = @(
+    @{ K = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender';                         N = 'DisableAntiSpyware' }
+    @{ K = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection';    N = 'DisableRealtimeMonitoring' }
+    @{ K = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection';    N = 'DisableBehaviorMonitoring' }
+    @{ K = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection';    N = 'DisableOnAccessProtection' }
+    @{ K = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection';    N = 'DisableIOAVProtection' }
+)
+
+# Services Windows needs, and the startup type Windows uses for them by default
+$Script:RepairServiceList = @(
+    @{ N = 'Audiosrv';             L = 'Windows Audio';                  T = 'Automatic'; Need = '' }
+    @{ N = 'AudioEndpointBuilder'; L = 'Windows Audio Endpoint Builder'; T = 'Automatic'; Need = '' }
+    @{ N = 'WlanSvc';              L = 'WLAN AutoConfig (Wi-Fi)';        T = 'Automatic'; Need = 'Wifi' }
+    @{ N = 'bthserv';              L = 'Bluetooth Support Service';      T = 'Manual';    Need = 'Bluetooth' }
+    @{ N = 'Spooler';              L = 'Print Spooler';                  T = 'Automatic'; Need = '' }
+)
+
+# Is a registry value set to exactly this value?
+function Test-RepairRegValue {
+    param([string]$Path, [string]$Name, $Value)
+    $st = Get-RegState $Path $Name
+    return [bool]($st.Exists -and $null -ne $st.Value -and ([string]$st.Value) -eq ([string]$Value))
+}
+
+# Domain-joined or Azure AD (Entra) joined: IT sets update/antivirus policies on purpose
+function Test-RepairManaged {
+    try {
+        $cs = @(Get-CimSafe 'Win32_ComputerSystem') | Select-Object -First 1
+        if ($cs -and $cs.PartOfDomain -eq $true) { return $true }
+    } catch {}
+    try {
+        if (Get-Command dsregcmd.exe -ErrorAction SilentlyContinue) {
+            $out = (@(& dsregcmd.exe /status 2>$null) | ForEach-Object { [string]$_ }) -join "`n"
+            if ($out -match 'AzureAdJoined\s*:\s*YES') { return $true }
+        }
+    } catch {}
+    return $false
+}
+
+# UseWUServer = 1 pointing at no server or at this PC itself = updates can never download
+function Test-RepairFakeWUServer {
+    if (-not (Test-RepairRegValue $Script:RepairAUKey 'UseWUServer' 1)) { return $false }
+    $server = [string](Get-RegValue $Script:RepairWUKey 'WUServer')
+    return [bool]([string]::IsNullOrWhiteSpace($server) -or $server -match 'localhost|127\.0\.0\.1|0\.0\.0\.0')
+}
+
+function Test-RepairHasWifi {
+    if (-not (Get-Command Get-NetAdapter -ErrorAction SilentlyContinue)) { return $false }
+    try {
+        return (@(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.NdisPhysicalMedium -eq 9 }).Count -gt 0)
+    } catch { return $false }
+}
+
+function Test-RepairHasBluetooth {
+    if (-not (Get-Command Get-PnpDevice -ErrorAction SilentlyContinue)) { return $false }
+    try {
+        return (@(Get-PnpDevice -Class Bluetooth -ErrorAction SilentlyContinue | Where-Object { $_ }).Count -gt 0)
+    } catch { return $false }
+}
+
+# Names of enabled antivirus products that aren't Defender (none on Windows Server / no data)
+function Get-RepairOtherAV {
+    $names = @()
+    try {
+        foreach ($av in @(Get-CimSafe 'AntiVirusProduct' -Namespace 'root/SecurityCenter2')) {
+            if (-not $av) { continue }
+            $name = ([string]$av.displayName).Trim()
+            if (-not $name -or $name -match 'Defender') { continue }
+            # productState: bits 12-15 = 1 means real-time protection is on.
+            # If it can't be read, assume the product is on (the safe choice).
+            $on = $true
+            try { if ($null -ne $av.productState) { $on = (((([int64]$av.productState) -shr 12) -band 0xF) -eq 1) } } catch {}
+            if ($on) { $names += $name }
+        }
+    } catch {}
+    return $names
+}
+
+# The applicable services (hashtables from RepairServiceList) that are Disabled right now
+function Get-RepairServiceTargets {
+    $list = New-Object System.Collections.Generic.List[object]
+    foreach ($svc in $Script:RepairServiceList) {
+        $ss = Get-ServiceState $svc.N
+        if (-not $ss -or $ss.Start -ne 4) { continue }
+        if ($svc.Need -eq 'Wifi' -and -not (Test-RepairHasWifi)) { continue }
+        if ($svc.Need -eq 'Bluetooth' -and -not (Test-RepairHasBluetooth)) { continue }
+        $list.Add($svc)
+    }
+    return $list
+}
+
+# One look at the PC. Booleans say which repair tweak to show; the arrays say why.
+function Get-RepairState {
+    $st = @{
+        Managed = $false
+        WindowsUpdate = $false; WUDetails = @()
+        Defender = $false; DefenderPolicies = @(); OtherAV = @()
+        UAC = $false; UACDetails = @()
+        Services = $false; DisabledServices = @(); DisabledServiceNames = @()
+    }
+
+    # ---- Windows Update ----
+    try {
+        foreach ($svc in @('wuauserv', 'BITS')) {
+            $ss = Get-ServiceState $svc
+            if ($ss -and $ss.Start -eq 4) { $st.WUDetails += "service $svc is disabled" }
+        }
+        foreach ($p in $Script:RepairWUPolicies) {
+            if (Test-RepairRegValue $p.K $p.N 1) { $st.WUDetails += "$($p.L) ($($p.N) = 1)" }
+        }
+        if (Test-RepairFakeWUServer) { $st.WUDetails += 'updates are pointed at a fake update server (UseWUServer)' }
+    } catch { Write-Log "REPAIR update check failed: $($_.Exception.Message)" }
+
+    # ---- Defender ----
+    try {
+        foreach ($p in $Script:RepairDefenderPolicies) {
+            if (Test-RepairRegValue $p.K $p.N 1) { $st.DefenderPolicies += "$($p.N) = 1" }
+        }
+    } catch { Write-Log "REPAIR defender check failed: $($_.Exception.Message)" }
+
+    # Only ask the (slower) "is this PC managed by IT?" question when it matters
+    if ($st.WUDetails.Count -gt 0 -or $st.DefenderPolicies.Count -gt 0) { $st.Managed = [bool](Test-RepairManaged) }
+    if ($st.DefenderPolicies.Count -gt 0) { $st.OtherAV = @(Get-RepairOtherAV) }
+    $st.WindowsUpdate = [bool](-not $st.Managed -and $st.WUDetails.Count -gt 0)
+    $st.Defender      = [bool](-not $st.Managed -and $st.DefenderPolicies.Count -gt 0 -and $st.OtherAV.Count -eq 0)
+
+    # ---- UAC ----
+    try {
+        if (Test-RepairRegValue $Script:RepairUacKey 'EnableLUA' 0) { $st.UACDetails += 'UAC is switched off (EnableLUA = 0)' }
+        if (Test-RepairRegValue $Script:RepairUacKey 'ConsentPromptBehaviorAdmin' 0) { $st.UACDetails += 'admin prompts are silently approved (ConsentPromptBehaviorAdmin = 0)' }
+    } catch { Write-Log "REPAIR uac check failed: $($_.Exception.Message)" }
+    $st.UAC = [bool]($st.UACDetails.Count -gt 0)
+
+    # ---- Essential services ----
+    try {
+        foreach ($svc in @(Get-RepairServiceTargets)) {
+            $st.DisabledServices     += $svc.L
+            $st.DisabledServiceNames += $svc.N
+        }
+    } catch { Write-Log "REPAIR service check failed: $($_.Exception.Message)" }
+    $st.Services = [bool]($st.DisabledServiceNames.Count -gt 0)
+
+    return $st
+}
+
+# "`nFound: a; b" for a tweak's Note (or nothing)
+function Format-RepairFound {
+    param($Details)
+    $d = @($Details | Where-Object { $_ })
+    if ($d.Count -eq 0) { return '' }
+    return "`nFound: $($d -join '; ')."
+}
+
+function Format-RepairServicesNote {
+    param($State)
+    $lines = @("Found disabled: $(@($State.DisabledServices) -join ', ').")
+    if (@($State.DisabledServiceNames) -contains 'Spooler') {
+        $lines += "The Print Spooler is sometimes disabled on purpose for security (PrintNightmare) -"
+        $lines += "only turn it on if you print. You'll be asked about it separately."
+    }
+    $lines += 'The services start again after a restart.'
+    return ($lines -join "`n")
+}
+
+# ---------------- the repair actions (called by the tweaks) ----------------
+function Invoke-RepairWindowsUpdate {
+    foreach ($svc in @('wuauserv', 'BITS')) {
+        $ss = Get-ServiceState $svc
+        if ($ss -and $ss.Start -eq 4) { Set-ServiceStartup $svc 'Manual' }
+    }
+    foreach ($p in $Script:RepairWUPolicies) {
+        if (Test-RepairRegValue $p.K $p.N 1) { Remove-Reg $p.K $p.N }
+    }
+    if (Test-RepairFakeWUServer) {
+        Remove-Reg $Script:RepairAUKey 'UseWUServer'
+        Remove-Reg $Script:RepairWUKey 'WUServer'
+    }
+}
+
+function Invoke-RepairDefender {
+    foreach ($p in $Script:RepairDefenderPolicies) {
+        if (Test-RepairRegValue $p.K $p.N 1) { Remove-Reg $p.K $p.N }
+    }
+}
+
+function Invoke-RepairUAC {
+    Set-Reg $Script:RepairUacKey 'EnableLUA' 1
+    # Only replace the "never ask" setting; a stricter choice the user made is kept
+    if (Test-RepairRegValue $Script:RepairUacKey 'ConsentPromptBehaviorAdmin' 0) {
+        Set-Reg $Script:RepairUacKey 'ConsentPromptBehaviorAdmin' 5
+    }
+}
+
+function Invoke-RepairServices {
+    $targets = @(Get-RepairServiceTargets)
+    $others  = @($targets | Where-Object { $_.N -ne 'Spooler' })
+    foreach ($svc in $targets) {
+        if ($svc.N -eq 'Spooler' -and $others.Count -gt 0 -and -not $Script:Preview) {
+            # Bundled with other services, so the user gets a say about the spooler on its own
+            if (-not (Ask 'Also turn the Print Spooler back on? (only needed if you print)' 'CHOICE' 'It is sometimes disabled on purpose for security (PrintNightmare).')) {
+                Skip 'Print Spooler'
+                continue
+            }
+        }
+        Set-ServiceStartup $svc.N $svc.T
+    }
+}
+
+# ---------------- for the PC report ----------------
+# One WARN per problem the repair tweaks can fix. The caller adds them to the health list.
+function Get-RepairHealthChecks {
+    param($State = $null)
+    $results = New-Object System.Collections.Generic.List[object]
+    try {
+        if (-not $State) { $State = Get-RepairState }
+        $hint = '(option 2 > Fix problems can fix this)'
+        if ($State.WindowsUpdate) { $results.Add([pscustomobject]@{ Status = 'WARN'; Text = "Windows Update is turned off $hint" }) }
+        if ($State.Defender)      { $results.Add([pscustomobject]@{ Status = 'WARN'; Text = "Microsoft Defender is turned off and no other antivirus is running $hint" }) }
+        if ($State.UAC)           { $results.Add([pscustomobject]@{ Status = 'WARN'; Text = "User Account Control (UAC) is turned off - Store apps and many games may not start $hint" }) }
+        if ($State.Services)      { $results.Add([pscustomobject]@{ Status = 'WARN'; Text = "Windows services are disabled: $(@($State.DisabledServices) -join ', ') $hint" }) }
+    } catch { Write-Log "REPAIR health check failed: $($_.Exception.Message)" }
+    return $results
+}
+
+# ---------------- tests ----------------
+function Test-RepairCategory {
+    param([switch]$RoundTrip)
+    $fails = 0
+    $cat   = 'Fix problems found on your PC'
+    $titles = @('Turn Windows Update back on', 'Turn Microsoft Defender back on', 'Turn User Account Control back on', 'Turn essential services back on')
+
+    # ---- read-only checks ----
+    $state = $null
+    try {
+        $state = Get-RepairState
+        $ok = ($state -is [hashtable])
+        foreach ($k in @('Managed', 'WindowsUpdate', 'Defender', 'UAC', 'Services')) {
+            if (-not ($state.ContainsKey($k) -and $state[$k] -is [bool])) { $ok = $false }
+        }
+        foreach ($k in @('WUDetails', 'DefenderPolicies', 'OtherAV', 'UACDetails', 'DisabledServices', 'DisabledServiceNames')) {
+            if (-not $state.ContainsKey($k)) { $ok = $false }
+        }
+        Write-TestResult $ok 'Repair: Get-RepairState returns the expected booleans and details'
+        if (-not $ok) { $fails++ }
+        $found = @('WindowsUpdate', 'Defender', 'UAC', 'Services' | Where-Object { $state[$_] })
+        Write-Host "         repair problems found here: $(if ($found.Count) { $found -join ', ' } else { 'none' })$(if ($state.Managed) { ' (managed PC)' })"
+    } catch {
+        Write-TestResult $false "Repair: Get-RepairState threw: $($_.Exception.Message)"
+        $fails++
+    }
+
+    try {
+        $checks = @(Get-RepairHealthChecks $state)
+        $ok = $true
+        foreach ($c in $checks) { if (-not ($c.Status -eq 'WARN' -and ([string]$c.Text).Length -gt 0)) { $ok = $false } }
+        if ($state) {
+            $expected = @('WindowsUpdate', 'Defender', 'UAC', 'Services' | Where-Object { $state[$_] }).Count
+            if ($checks.Count -ne $expected) { $ok = $false }
+        }
+        Write-TestResult $ok "Repair: Get-RepairHealthChecks returns one WARN per problem ($($checks.Count))"
+        if (-not $ok) { $fails++ }
+    } catch {
+        Write-TestResult $false "Repair: Get-RepairHealthChecks threw: $($_.Exception.Message)"
+        $fails++
+    }
+
+    if ($Script:Sys) {
+        try {
+            Initialize-Tweaks | Out-Null
+            $items = @($Script:Tweaks | Where-Object { $_.Cat -eq $cat })
+            $ok = ($Script:Categories -contains $cat) -and ($items.Count -eq $titles.Count)
+            foreach ($t in $items) {
+                if (-not ($titles -contains $t.Title) -or $t.Show -isnot [bool] -or $t.Action -isnot [scriptblock]) { $ok = $false }
+            }
+            Write-TestResult $ok "Repair: the '$cat' category has its $($titles.Count) tweaks"
+            if (-not $ok) { $fails++ }
+
+            # Every repair action must preview cleanly (visible or not) and change nothing
+            $journalBefore = Test-Path -LiteralPath $Script:JournalFile
+            $wasPreview = $Script:Preview
+            $Script:Preview = $true
+            $ok = $true
+            try {
+                foreach ($t in $items) {
+                    try { & $t.Action | Out-Null }
+                    catch { $ok = $false; Write-Host "         preview of '$($t.Title)' threw: $($_.Exception.Message)" }
+                }
+            } finally { $Script:Preview = $wasPreview }
+            if ((Test-Path -LiteralPath $Script:JournalFile) -ne $journalBefore) { $ok = $false }
+            Write-TestResult $ok 'Repair: every repair action previews without errors or changes'
+            if (-not $ok) { $fails++ }
+        } catch {
+            Write-TestResult $false "Repair: building the tweak list threw: $($_.Exception.Message)"
+            $fails++
+        }
+    }
+
+    if (-not $RoundTrip) { return [int]$fails }
+
+    # ---- round trip: fake a broken Windows Update, fix it, undo the fix ----
+    $title   = 'Turn Windows Update back on'
+    $orig    = Get-RegState $Script:RepairAUKey 'NoAutoUpdate'
+    $created = if ($orig.KeyExists) { $null } else { Get-MissingKeyRoot $Script:RepairAUKey }
+    $aside   = "$($Script:JournalFile).before-repairtest"
+    $wasPreview = $Script:Preview
+    $Script:Preview = $false
+    # Start with an empty journal so an earlier real fix isn't mixed into this test
+    if (Test-Path -LiteralPath $Script:JournalFile) { Move-Item -LiteralPath $Script:JournalFile -Destination $aside -Force }
+    try {
+        Write-RegData $Script:RepairAUKey 'NoAutoUpdate' 1 'DWord'
+        Initialize-Tweaks | Out-Null
+        $rs = Get-RepairState
+        $t  = @($Script:Tweaks | Where-Object { $_.Title -eq $title }) | Select-Object -First 1
+        if ($rs.Managed) {
+            Write-TestResult $true "Repair: '$title' visibility not checked (this PC is managed by IT, so it is hidden on purpose)"
+        } else {
+            $ok = [bool]($t -and $t.Show)
+            Write-TestResult $ok "Repair: '$title' shows up when NoAutoUpdate = 1"
+            if (-not $ok) { $fails++ }
+        }
+        if (-not $t) { throw "tweak '$title' not found" }
+
+        Invoke-Tweak $t | Out-Null
+        $ok = -not (Get-RegState $Script:RepairAUKey 'NoAutoUpdate').Exists
+        Write-TestResult $ok "Repair: '$title' removed NoAutoUpdate"
+        if (-not $ok) { $fails++ }
+
+        $rec = @(Get-TweakJournal | Where-Object { $_.Title -eq $title }) | Select-Object -First 1
+        if (-not $rec) { throw "no undo record for '$title'" }
+        $undoFails = [int](@(Undo-TweakRecord $rec)[-1])
+        $now = Get-RegState $Script:RepairAUKey 'NoAutoUpdate'
+        $ok = ($undoFails -eq 0) -and $now.Exists -and ([string]$now.Value -eq '1')
+        Write-TestResult $ok "Repair: undo put NoAutoUpdate back to 1"
+        if (-not $ok) { $fails++ }
+    } catch {
+        Write-TestResult $false "Repair round trip: $($_.Exception.Message)"
+        $fails++
+    } finally {
+        try {
+            # If something failed halfway, undo whatever the test applied
+            foreach ($r in @(Get-TweakJournal | Where-Object { $_.Title -eq $title })) { Undo-TweakRecord $r | Out-Null }
+        } catch {}
+        try {
+            if ($orig.Exists) { Write-RegData $Script:RepairAUKey 'NoAutoUpdate' $orig.Value $orig.Kind }
+            else {
+                Remove-RegData $Script:RepairAUKey 'NoAutoUpdate'
+                if ($created) { Remove-RegTreeIfEmpty $created }
+            }
+        } catch {
+            Write-TestResult $false "Repair round trip: couldn't restore NoAutoUpdate: $($_.Exception.Message)"
+            $fails++
+        }
+        Remove-Item -LiteralPath $Script:JournalFile -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $aside) { Move-Item -LiteralPath $aside -Destination $Script:JournalFile -Force }
+        $Script:Preview = $wasPreview
+        try { Initialize-Tweaks | Out-Null } catch {}
+    }
+    return [int]$fails
+}
+
+# ============================================================
 # SELF-TEST (run by GitHub Actions on a real Windows machine)
 #   -SelfTest              : scan + preview every tweak, change nothing
 #   -SelfTest -RoundTrip   : also APPLY every tweak, UNDO it, and check
@@ -5832,6 +6242,7 @@ function Invoke-SelfTest {
     $failures += [int](Test-TweakDrift -RoundTrip:$RoundTrip)
     $failures += [int](Test-AppUpdates)
     $failures += [int](Test-SpaceReport -RoundTrip:$RoundTrip)
+    $failures += [int](Test-RepairCategory -RoundTrip:$RoundTrip)
 
     Write-Host ""
     if ($failures -eq 0) { Write-Host "SELF-TEST PASSED" -ForegroundColor Green; return 0 }
