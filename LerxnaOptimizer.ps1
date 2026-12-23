@@ -1404,6 +1404,9 @@ function Get-HealthChecks {
         }
     } catch { Write-Log "HEALTH gpu check failed: $($_.Exception.Message)" }
 
+    # ---- Devices with problems / missing drivers (report only) ----
+    try { foreach ($r in @(Get-DeviceHealthChecks)) { if ($r) { $results.Add($r) } } } catch { Write-Log "HEALTH device check failed: $($_.Exception.Message)" }
+
     # ---- RAM speed (XMP / EXPO) ----
     try {
         $sticks = @(Get-CimSafe 'Win32_PhysicalMemory' | Where-Object { $_.Speed })
@@ -6304,6 +6307,208 @@ function Test-CheckupMenu {
 }
 
 # ============================================================
+# DEVICE PROBLEMS (read-only, shown in the PC report health list)
+# ============================================================
+# Devices with a Device Manager problem code: "Unknown device",
+# missing chipset/LAN/Wi-Fi drivers, code 43 GPUs and USB devices.
+# Report only - nothing here enables, disables or installs anything.
+
+# Pure filter: keeps real problem devices, drops unplugged/not-present
+# devices and the virtual-machine / remote-session noise.
+function Select-DeviceProblems {
+    param($Items)
+    $out = New-Object System.Collections.Generic.List[object]
+    foreach ($d in @($Items)) {
+        if ($null -eq $d) { continue }
+        $code = 0
+        try { $code = [int]$d.ConfigManagerErrorCode } catch { $code = 0 }
+        if ($code -eq 0 -or $code -eq 45 -or $code -eq 24) { continue }   # 45 = not connected, 24 = not present
+        if ($d.PSObject.Properties['Present'] -and $d.Present -eq $false) { continue }
+        $name = ([string]$d.Name).Trim()
+        if ($name -match 'Kernel Debug|Remote Desktop|Hyper-V|Microsoft Basic Display') { continue }
+        if (-not $name) { $name = 'Unknown device' }
+        $class = ''
+        if ($d.PSObject.Properties['PNPClass']) { $class = ([string]$d.PNPClass).Trim() }
+        if (-not $class -and $d.PSObject.Properties['ClassGuid']) { $class = ([string]$d.ClassGuid).Trim() }   # Windows 8.1 has no PNPClass
+        $out.Add([pscustomobject]@{
+            Name                   = $name
+            PNPClass               = $class
+            DeviceID               = [string]$d.DeviceID
+            ConfigManagerErrorCode = $code
+        })
+    }
+    return $out
+}
+
+# All problem devices on this PC (empty if WMI can't be read)
+function Get-DeviceProblems {
+    $raw = @()
+    try { $raw = @(Get-CimSafe 'Win32_PnPEntity' 'ConfigManagerErrorCode <> 0') } catch { $raw = @() }
+    return @(Select-DeviceProblems $raw)
+}
+
+# Pure: plain-English meaning of a Device Manager problem code
+function Get-DeviceProblemText {
+    param([int]$Code, [string]$Class = '')
+    $isDisplay = ($Class -match 'Display') -or ($Class -match '4d36e968-e325-11ce-bfc1-08002be10318')
+    $isUsb     = ($Class -match '^USB') -or ($Class -match '36fc9e60-c465-11cf-8056-444553540000')
+    switch ($Code) {
+        28 { return 'No driver installed - get chipset/motherboard drivers from the PC or motherboard maker, or Settings > Windows Update > Advanced options > Optional updates' }
+        1  { return 'Driver broken - reinstall it' }
+        18 { return 'Driver broken - reinstall it' }
+        31 { return 'Driver broken - reinstall it' }
+        37 { return 'Driver broken - reinstall it' }
+        39 { return 'Driver broken - reinstall it' }
+        10 { return "Can't start - update or reinstall its driver" }
+        43 {
+            if ($isDisplay) { return 'Device reported a problem - clean-reinstall the graphics driver' }
+            if ($isUsb)     { return 'Device reported a problem - replug it or try another USB port' }
+            return 'Device reported a problem and was stopped - replug it or update its driver'
+        }
+        14 { return 'Restart needed to finish setting it up' }
+        22 { return 'Disabled (maybe on purpose)' }
+        32 { return 'Its driver service is disabled - often a debloat tool (see System tweaks > Fix problems)' }
+        48 { return 'Driver blocked by Windows as known-bad - get an updated driver' }
+        52 { return "Driver signature can't be verified" }
+    }
+    return "Problem code $Code"
+}
+
+# Pure formatter: problem devices -> health items. Real problems first,
+# at most $Max device lines, then "and N more" and a Device Manager hint.
+function Format-DeviceHealthChecks {
+    param($Problems, [int]$Max = 5)
+    $results = New-Object System.Collections.Generic.List[object]
+    $list = @(@($Problems) | Where-Object { $null -ne $_ })
+    if ($list.Count -eq 0) { return $results }
+    $ordered = @($list | Where-Object { [int]$_.ConfigManagerErrorCode -ne 22 }) + @($list | Where-Object { [int]$_.ConfigManagerErrorCode -eq 22 })
+    $shown = 0
+    foreach ($p in $ordered) {
+        if ($shown -ge $Max) { break }
+        $code = [int]$p.ConfigManagerErrorCode
+        $status = 'WARN'
+        if ($code -eq 22) { $status = 'INFO' }
+        $text = Get-DeviceProblemText $code ([string]$p.PNPClass)
+        $results.Add([pscustomobject]@{ Status = $status; Text = "Device '$($p.Name)': $text (code $code)" })
+        $shown++
+    }
+    $rest = @($ordered | Select-Object -Skip $shown)
+    if ($rest.Count -gt 0) {
+        $restStatus = 'INFO'
+        if (@($rest | Where-Object { [int]$_.ConfigManagerErrorCode -ne 22 }).Count -gt 0) { $restStatus = 'WARN' }
+        $results.Add([pscustomobject]@{ Status = $restStatus; Text = "...and $($rest.Count) more device(s) with problems" })
+    }
+    $results.Add([pscustomobject]@{ Status = 'INFO'; Text = 'Open Device Manager: right-click Start > Device Manager' })
+    return $results
+}
+
+# Health items for the PC report (never throws)
+function Get-DeviceHealthChecks {
+    try { return @(Format-DeviceHealthChecks @(Get-DeviceProblems)) }
+    catch { Write-Log "DEVICE check failed: $($_.Exception.Message)" }
+    return @()
+}
+
+# Self-test: problem texts, filter, cap and the live check
+function Test-DeviceCheck {
+    $fail = 0
+    $valid = @('OK', 'WARN', 'INFO')
+    try {
+        $t = Get-DeviceProblemText 28 ''
+        $ok = ($t -match 'No driver') -and ($t -match 'chipset')
+        Write-TestResult $ok "Device check: code 28 text ($t)"; if (-not $ok) { $fail++ }
+
+        $t = Get-DeviceProblemText 43 'Display'
+        $ok = $t -match 'graphics'
+        Write-TestResult $ok "Device check: code 43 on a GPU mentions graphics ($t)"; if (-not $ok) { $fail++ }
+
+        $t = Get-DeviceProblemText 43 '{4d36e968-e325-11ce-bfc1-08002be10318}'
+        $ok = $t -match 'graphics'
+        Write-TestResult $ok "Device check: code 43 with the Display class GUID (Windows 8.1) mentions graphics"; if (-not $ok) { $fail++ }
+
+        $t = Get-DeviceProblemText 43 'USB'
+        $ok = $t -match 'port'
+        Write-TestResult $ok "Device check: code 43 on USB says try another port ($t)"; if (-not $ok) { $fail++ }
+
+        $t = Get-DeviceProblemText 22 ''
+        $ok = $t -match 'Disabled'
+        Write-TestResult $ok "Device check: code 22 text ($t)"; if (-not $ok) { $fail++ }
+
+        $t = Get-DeviceProblemText 999 ''
+        $ok = $t -eq 'Problem code 999'
+        Write-TestResult $ok "Device check: unknown code text ($t)"; if (-not $ok) { $fail++ }
+    } catch {
+        Write-TestResult $false "Device check: problem texts threw: $($_.Exception.Message)"; $fail++
+    }
+
+    try {
+        $items = @(
+            [pscustomobject]@{ Name = '';        PNPClass = $null;   ClassGuid = $null; DeviceID = 'A'; ConfigManagerErrorCode = 28; Present = $true }
+            [pscustomobject]@{ Name = 'Mouse';   PNPClass = 'Mouse'; ClassGuid = $null; DeviceID = 'B'; ConfigManagerErrorCode = 45; Present = $true }
+            [pscustomobject]@{ Name = 'Gone';    PNPClass = 'USB';   ClassGuid = $null; DeviceID = 'C'; ConfigManagerErrorCode = 24; Present = $true }
+            [pscustomobject]@{ Name = 'Ghost';   PNPClass = 'USB';   ClassGuid = $null; DeviceID = 'D'; ConfigManagerErrorCode = 43; Present = $false }
+            [pscustomobject]@{ Name = 'Microsoft Kernel Debug Network Adapter'; PNPClass = 'Net'; ClassGuid = $null; DeviceID = 'E'; ConfigManagerErrorCode = 10; Present = $true }
+            [pscustomobject]@{ Name = 'Fine';    PNPClass = 'Net';   ClassGuid = $null; DeviceID = 'F'; ConfigManagerErrorCode = 0;  Present = $true }
+            [pscustomobject]@{ Name = 'Webcam';  PNPClass = 'Camera'; ClassGuid = $null; DeviceID = 'G'; ConfigManagerErrorCode = 22; Present = $true }
+            [pscustomobject]@{ Name = 'Old GPU'; ClassGuid = '{4d36e968-e325-11ce-bfc1-08002be10318}'; DeviceID = 'H'; ConfigManagerErrorCode = 43 }
+        )
+        $kept = @(Select-DeviceProblems $items)
+        $ids = @($kept | ForEach-Object { $_.DeviceID }) -join ','
+        $ok = $ids -eq 'A,G,H'
+        Write-TestResult $ok "Device check: filter drops code 45/24, not-present and VM devices (kept: $ids)"; if (-not $ok) { $fail++ }
+
+        $unknown = @($kept | Where-Object { $_.DeviceID -eq 'A' })
+        $ok = ($unknown.Count -eq 1) -and ($unknown[0].Name -eq 'Unknown device')
+        Write-TestResult $ok "Device check: a device without a name is called 'Unknown device'"; if (-not $ok) { $fail++ }
+
+        $gpu = @($kept | Where-Object { $_.DeviceID -eq 'H' })
+        $ok = ($gpu.Count -eq 1) -and ($gpu[0].PNPClass -match '4d36e968')
+        Write-TestResult $ok "Device check: falls back to ClassGuid when PNPClass is missing"; if (-not $ok) { $fail++ }
+
+        $ok = @(Select-DeviceProblems $null).Count -eq 0
+        Write-TestResult $ok "Device check: filter handles no devices"; if (-not $ok) { $fail++ }
+    } catch {
+        Write-TestResult $false "Device check: filter threw: $($_.Exception.Message)"; $fail++
+    }
+
+    try {
+        $many = @()
+        for ($i = 1; $i -le 7; $i++) { $many += [pscustomobject]@{ Name = "Dev$i"; PNPClass = 'System'; DeviceID = "X$i"; ConfigManagerErrorCode = 28 } }
+        $many = @([pscustomobject]@{ Name = 'Off'; PNPClass = 'Camera'; DeviceID = 'X0'; ConfigManagerErrorCode = 22 }) + $many
+        $lines = @(Format-DeviceHealthChecks $many)
+        $devLines = @($lines | Where-Object { $_.Text -like "Device '*" })
+        $moreLine = @($lines | Where-Object { $_.Text -match '\b3 more\b' })
+        $dmLine   = @($lines | Where-Object { $_.Text -match 'Device Manager' })
+        $offShown = @($lines | Where-Object { $_.Text -like "Device 'Off'*" })
+        $bad      = @($lines | Where-Object { ($valid -notcontains [string]$_.Status) -or -not ([string]$_.Text).Trim() })
+        $ok = ($lines.Count -eq 7) -and ($devLines.Count -eq 5) -and ($moreLine.Count -eq 1) -and ($moreLine[0].Status -eq 'WARN') -and
+              ($dmLine.Count -eq 1) -and ($offShown.Count -eq 0) -and ($bad.Count -eq 0)
+        Write-TestResult $ok "Device check: shows at most 5 devices (real problems first), then 'and 3 more' and the Device Manager hint ($($lines.Count) line(s))"
+        if (-not $ok) { $fail++ }
+
+        $one = @(Format-DeviceHealthChecks @([pscustomobject]@{ Name = 'Off'; PNPClass = 'Camera'; DeviceID = 'X0'; ConfigManagerErrorCode = 22 }))
+        $ok = ($one.Count -eq 2) -and ($one[0].Status -eq 'INFO') -and ($one[1].Text -match 'Device Manager')
+        Write-TestResult $ok "Device check: a disabled device is INFO, not a warning"; if (-not $ok) { $fail++ }
+
+        $ok = @(Format-DeviceHealthChecks @()).Count -eq 0
+        Write-TestResult $ok "Device check: nothing is listed when there are no problem devices"; if (-not $ok) { $fail++ }
+    } catch {
+        Write-TestResult $false "Device check: formatter threw: $($_.Exception.Message)"; $fail++
+    }
+
+    try {
+        $live = @(Get-DeviceHealthChecks)
+        $bad = @($live | Where-Object { -not $_ -or ($valid -notcontains [string]$_.Status) -or -not ([string]$_.Text).Trim() })
+        $ok = $bad.Count -eq 0
+        Write-TestResult $ok "Device check: runs on this PC ($($live.Count) item(s), all valid)"; if (-not $ok) { $fail++ }
+        foreach ($l in $live) { Write-Host "         $($l.Status): $($l.Text)" }
+    } catch {
+        Write-TestResult $false "Device check: live check threw: $($_.Exception.Message)"; $fail++
+    }
+    return [int]$fail
+}
+
+# ============================================================
 # SELF-TEST (run by GitHub Actions on a real Windows machine)
 #   -SelfTest              : scan + preview every tweak, change nothing
 #   -SelfTest -RoundTrip   : also APPLY every tweak, UNDO it, and check
@@ -6484,6 +6689,7 @@ function Invoke-SelfTest {
     $failures += [int](Test-SpaceReport -RoundTrip:$RoundTrip)
     $failures += [int](Test-RepairCategory -RoundTrip:$RoundTrip)
     $failures += [int](Test-CheckupMenu)
+    $failures += [int](Test-DeviceCheck)
 
     Write-Host ""
     if ($failures -eq 0) { Write-Host "SELF-TEST PASSED" -ForegroundColor Green; return 0 }
