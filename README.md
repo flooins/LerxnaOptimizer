@@ -63,30 +63,44 @@ You can go one by one (Y/N), type numbers (`1,3,5-7`), or turn off everything ma
 
 Startup items are turned off **the same way Task Manager does it** (nothing is deleted), so they show as "Disabled" in Task Manager and can be turned back on from the scanner or the Undo menu. Services are set to Manual, not Disabled.
 
-### 3. 40+ tweaks in 8 categories
+### 3. 40+ tweaks in 9 categories
 | Category | Examples |
 |---|---|
-| Performance | Visual effects, High / Ultimate Performance plan, hibernation, Fast Startup, SysMain, search indexing, background apps, Delivery Optimization, faster shutdown, BSOD auto-restart |
-| Gaming | Game Mode, Game DVR off, game/audio priority, HAGS, mouse acceleration off, Sticky Keys popup off |
-| Privacy & Telemetry | Telemetry + DiagTrack + telemetry tasks, activity history, advertising ID, typing data, Cortana/Bing search, Recall/Copilot, location, error reporting, Edge background |
+| Fix problems found on your PC | Only shows up when something is broken: turns Windows Update, Microsoft Defender, UAC and essential services (audio, Wi-Fi, Bluetooth, printing) back on after other "debloat" tools turned them off |
+| Performance | Automatic cleanup (Storage Sense), visual effects, High / Ultimate Performance plan, hibernation, Fast Startup, SysMain, search indexing, background apps, Delivery Optimization, faster shutdown, BSOD auto-restart |
+| Gaming | Game Mode, Game Bar recording off, game/audio priority, HAGS, Memory Integrity off (optional), mouse acceleration off, Sticky Keys popup off, games on the fast GPU (hybrid-graphics laptops), optimizations for windowed games (Windows 11) |
+| Privacy & Telemetry | Telemetry + DiagTrack + telemetry tasks, cross-device features (optional), activity history, advertising ID, typing data, Cortana/Bing search, Recall/Copilot, location, error reporting, Edge background |
 | Ads, Tips & Suggestions | Start/lock screen/Settings ads, auto-installed apps, Widgets/News |
 | Appearance & Explorer | Dark mode, file extensions/hidden files, recent files, taskbar, classic right-click menu, "End task" on taskbar |
 | Apps & Bloatware | Built-in app remover (only lists apps you have), Xbox apps, background updaters/telemetry, OneDrive |
-| Windows Update | No forced restarts, exclude drivers |
+| Windows Update | No forced restarts (plus active hours 8 AM - 2 AM), exclude drivers |
 | Advanced | Block touch keyboard |
 
 Three modes: **ask about everything**, **recommended** (auto-applies the safe ones, asks about the rest), or **express** (recommended only, no questions).
 
 ### 4. Junk cleanup & repair
-Temp files, Windows Update cache, crash dumps, GPU shader caches, Recycle Bin, Delivery Optimization cache, DNS flush, DISM component cleanup, SFC/DISM repair. Shows how much space each one frees before asking.
+Shows where your disk space went first, then: temp files, Windows Update cache, crash dumps, GPU shader caches, Recycle Bin, Delivery Optimization cache, DNS flush, DISM component cleanup, SFC/DISM repair. Shows how much space each one frees before asking.
 
 ### 5. Health checks
 The PC report also checks:
-- **Disk health**: SMART status, SSD wear and temperature for every drive
+- **Disk health**: SMART status, SSD wear and temperature for every drive, and whether TRIM is on for SSDs
 - **GPU driver age**: warns if it's over a year old, or if no real driver is installed
 - **RAM speed**: warns if your RAM runs slower than it's rated for (XMP / EXPO turned off in the BIOS)
+- **Security**: antivirus and firewall on, virus definitions up to date, UAC on, last Windows update, pending restart
+- **Game readiness**: Secure Boot and TPM (needed by some anti-cheats), Memory Integrity, missing page file
+- **Laptop battery wear**
+- **Crashes**: blue screens, hard freezes and hardware errors in the last 30 days
+- **Damage from other tools**: Windows Update, Defender or UAC turned off
+- **Tweaks Windows changed back** after an update
 
-### 6. Safety
+### 6. PC check-up (option 9)
+- **Crash and freeze report**: blue screens with what they usually mean, sudden shutdowns, GPU driver resets, hardware errors and the apps that crash most
+- **Where did my disk space go?**: biggest folders, game libraries, Windows.old, hibernation file and largest programs, with advice, plus safe Windows.old removal
+- **Update my apps**: updates the apps you pick with winget (Windows' built-in app updater)
+- **Did Windows undo my tweaks?**: big Windows updates often change settings back; this shows which ones and re-applies them
+- **Before / after report**: startup items, boot time, RAM in use and free space compared with your first run
+
+### 7. Safety
 - **Preview mode** (`Preview-LerxnaOptimizer.bat`, `-Preview`, or option 8 in the menu): see every change before it happens
 - **Every tweak can be undone on its own**. Before changing anything, the old value of every registry setting, service, scheduled task and power setting is saved. The Undo menu lists each tweak you applied, so you can undo all of them, pick some, or preview what undoing would do. The only things that can't be undone automatically (uninstalled apps, OneDrive) are labelled clearly.
 - Offers to create a **System Restore point** before anything changes

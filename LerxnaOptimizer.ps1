@@ -1,5 +1,5 @@
 # ============================================================
-#            Lerxna Optimizer v2.1 - Windows Setup Script
+#            Lerxna Optimizer v2.2 - Windows Setup Script
 #                    Run as Administrator
 # ============================================================
 #  Usage
@@ -9,6 +9,18 @@
 #   .\LerxnaOptimizer.ps1 -SelfTest   automated test, used by GitHub
 #                                     Actions (add -RoundTrip to apply
 #                                     every tweak, undo it and verify)
+#
+#  What's new in v2.2
+#   - PC check-up menu (option 9): crash and freeze report, disk
+#     space finder, app updates (winget), "did Windows undo my
+#     tweaks?", before/after report
+#   - "Fix problems found on your PC": repairs what other debloat
+#     tools broke (Windows Update, Defender, UAC, services)
+#   - More health checks (antivirus, firewall, updates, UAC, Secure
+#     Boot/TPM, battery, page file, TRIM, Memory Integrity)
+#   - New tweaks: fast GPU for games, windowed game optimizations,
+#     Memory Integrity, cross-device features, Storage Sense
+#   - Safer tweaks and a stricter Windows self-test
 #
 #  What's new in v2.1
 #   - Every tweak can be undone on its own: old values are saved
@@ -113,7 +125,7 @@ if ($SelfTest) {
 }
 
 $ProgressPreference = 'SilentlyContinue'
-try { $Host.UI.RawUI.WindowTitle = 'Lerxna Optimizer v2.1' } catch {}
+try { $Host.UI.RawUI.WindowTitle = 'Lerxna Optimizer v2.2' } catch {}
 # Make the window wide enough for the tables (silently ignored where not possible, e.g. Windows Terminal)
 try {
     $raw = $Host.UI.RawUI
@@ -126,7 +138,7 @@ try {
 # ------------------------------------------------------------
 # Globals
 # ------------------------------------------------------------
-$Script:Version   = '2.1'
+$Script:Version   = '2.2'
 $Script:DataDir   = Join-Path $env:ProgramData 'LerxnaOptimizer'
 try { New-Item -ItemType Directory -Path $Script:DataDir -Force -ErrorAction Stop | Out-Null }
 catch {
@@ -6097,6 +6109,63 @@ function Test-RepairCategory {
 }
 
 # ============================================================
+# PC CHECK-UP MENU (main menu option 9)
+# Reports and one-off fixes: crashes, disk space, app updates,
+# tweaks Windows changed back, before/after numbers.
+# ============================================================
+function Invoke-CheckupMenu {
+    while ($true) {
+        Section "PC Check-up"
+        $hasOld = $false
+        try { $hasOld = [bool](Test-WindowsOldExists) } catch {}
+        $valid = @('0', '1', '2', '4', '5', '6', '7')
+        Write-Host "   [1] Crash and freeze report (blue screens, freezes, crashing apps)"
+        Write-Host "   [2] Where did my disk space go?"
+        if ($hasOld) {
+            Write-Host "   [3] Remove Windows.old (your previous Windows version)"
+            $valid += '3'
+        }
+        Write-Host "   [4] Update my apps (winget)"
+        Write-Host "   [5] Did Windows undo my tweaks?"
+        Write-Host "   [6] Before / after report"
+        Write-Host "   [7] Start a new before / after baseline"
+        Write-Host "   [0] Back"
+        $c = Read-Choice "Choose:" $valid
+        switch ($c) {
+            '0' { return }
+            '1' { Invoke-Safely -Name 'Crash report'       -Block { Show-CrashReport } }
+            '2' { Invoke-Safely -Name 'Disk space report'  -Block { Show-SpaceReport } }
+            '3' { Invoke-Safely -Name 'Remove Windows.old' -Block { Invoke-RemoveWindowsOld } }
+            '4' { Invoke-Safely -Name 'App updates'        -Block { Invoke-AppUpdates } }
+            '5' { Invoke-Safely -Name 'Tweak check'        -Block { Invoke-DriftCheck } }
+            '6' { Invoke-Safely -Name 'Before / after'     -Block { Show-PerfComparison } }
+            '7' { Invoke-Safely -Name 'New baseline'       -Block { Reset-PerfBaseline } }
+        }
+        if (-not $Script:NonInteractive) { try { Read-Host "`n  Press Enter to go back to the check-up menu" | Out-Null } catch {} }
+    }
+}
+
+# Self-test for the check-up menu: everything it calls exists, and in
+# non-interactive mode it returns straight away without doing anything.
+function Test-CheckupMenu {
+    $fail = 0
+    foreach ($fn in @('Show-CrashReport', 'Show-SpaceReport', 'Test-WindowsOldExists', 'Invoke-RemoveWindowsOld',
+                      'Invoke-AppUpdates', 'Invoke-DriftCheck', 'Show-PerfComparison', 'Reset-PerfBaseline', 'Invoke-Safely')) {
+        $ok = [bool](Get-Command $fn -CommandType Function -ErrorAction SilentlyContinue)
+        Write-TestResult $ok "Check-up menu: $fn exists"
+        if (-not $ok) { $fail++ }
+    }
+    try {
+        Invoke-CheckupMenu | Out-Null
+        Write-TestResult $true 'Check-up menu: returns straight away in non-interactive mode'
+    } catch {
+        Write-TestResult $false "Check-up menu threw: $($_.Exception.Message)"
+        $fail++
+    }
+    return [int]$fail
+}
+
+# ============================================================
 # SELF-TEST (run by GitHub Actions on a real Windows machine)
 #   -SelfTest              : scan + preview every tweak, change nothing
 #   -SelfTest -RoundTrip   : also APPLY every tweak, UNDO it, and check
@@ -6243,6 +6312,7 @@ function Invoke-SelfTest {
     $failures += [int](Test-AppUpdates)
     $failures += [int](Test-SpaceReport -RoundTrip:$RoundTrip)
     $failures += [int](Test-RepairCategory -RoundTrip:$RoundTrip)
+    $failures += [int](Test-CheckupMenu)
 
     Write-Host ""
     if ($failures -eq 0) { Write-Host "SELF-TEST PASSED" -ForegroundColor Green; return 0 }
@@ -6306,10 +6376,11 @@ while ($running) {
     Write-Host "   [5] Undo / restore"
     Write-Host "   [6] Create a restore point"
     Write-Host "   [7] Show my PC scan again"
+    Write-Host "   [9] PC check-up (crashes, disk space, app updates, before/after)"
     if ($Script:Preview) { Write-Host "   [8] Preview mode: ON  (nothing is being changed - pick 8 to turn it off)" -ForegroundColor Cyan }
     else                 { Write-Host "   [8] Preview mode: OFF (turn on to see what would change without changing anything)" }
     Write-Host "   [0] Finish & exit"
-    $choice = Read-Choice "Choose [0-8]:" @('0', '1', '2', '3', '4', '5', '6', '7', '8')
+    $choice = Read-Choice "Choose [0-9]:" @('0', '1', '2', '3', '4', '5', '6', '7', '8', '9')
 
     switch ($choice) {
         '1' {
@@ -6337,6 +6408,7 @@ while ($running) {
             if ($Script:Preview) { Done "Preview mode ON - everything will show what it WOULD change, and change nothing." }
             else { Done "Preview mode OFF - changes will be applied again (you'll still be asked first)." }
         }
+        '9' { Invoke-Safely -Name 'PC check-up' -Block { Invoke-CheckupMenu } }
         '0' { $running = $false }
     }
 }
