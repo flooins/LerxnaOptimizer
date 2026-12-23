@@ -4204,7 +4204,7 @@ function Show-PerfComparison {
     $bootSame = ($null -ne $After.BootSec) -and ([string]$After.BootSec -eq [string]$before.BootSec) -and
                 ([string]$After.DesktopSec -eq [string]$before.DesktopSec)
     if ($bootSame -and ($Script:Applied.Count -gt 0 -or $Script:StartupChanges -gt 0)) {
-        Info "Restart and run Lerxna Optimizer again to see the new boot time."
+        Info "Use Restart (not Shut down), then run Lerxna Optimizer again to see the new boot time."
     }
 }
 
@@ -4421,6 +4421,7 @@ function Get-CrashReport {
 
     # ---- Crash dump files ----
     $dumps = @(Get-ChildItem -Path "$env:SystemRoot\Minidump\*.dmp" -ErrorAction SilentlyContinue)
+    $recentDumps = @($dumps | Where-Object { $_ -and $_.LastWriteTime -ge $since })
     $newestDump = $null
     if ($dumps.Count) { $newestDump = ($dumps | Sort-Object LastWriteTime -Descending | Select-Object -First 1).LastWriteTime }
 
@@ -4446,7 +4447,13 @@ function Get-CrashReport {
     # ---- Hardware errors (WHEA) ----
     $wheaFatal = 0; $wheaCorrected = 0
     foreach ($e in @(Get-CrashEvents @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WHEA-Logger'; StartTime = $since })) {
-        if ($e.Id -eq 1 -or $e.Id -eq 18) { $wheaFatal++ } else { $wheaCorrected++ }
+        # Classify by severity (works in every Windows language): 1 Critical / 2 Error = fatal,
+        # 3 Warning = corrected. If the level is missing, ids 1 and 18 are the fatal ones.
+        $lvl = 0
+        try { if ($null -ne $e.Level) { $lvl = [int]$e.Level } } catch { $lvl = 0 }
+        if ($lvl -ge 1 -and $lvl -le 2) { $wheaFatal++ }
+        elseif ($lvl -eq 0 -and ($e.Id -eq 1 -or $e.Id -eq 18)) { $wheaFatal++ }
+        else { $wheaCorrected++ }
     }
 
     # ---- App crashes and freezes ----
@@ -4471,7 +4478,16 @@ function Get-CrashReport {
     $stability = $null
     if (-not $SkipStability) {
         try {
-            $m = @(Get-CimSafe 'Win32_ReliabilityStabilityMetrics' | Where-Object { $_ -and $null -ne $_.SystemStabilityIndex } | Sort-Object TimeGenerated | Select-Object -Last 1)
+            # Only read the last few days (the full history is one row per hour); fall back to everything.
+            $m = @()
+            $since2 = $null
+            try { $since2 = [Management.ManagementDateTimeConverter]::ToDmtfDateTime((Get-Date).AddDays(-3)) } catch { $since2 = $null }
+            if ($since2) {
+                $m = @(Get-CimSafe 'Win32_ReliabilityStabilityMetrics' "TimeGenerated >= '$since2'" | Where-Object { $_ -and $null -ne $_.SystemStabilityIndex } | Sort-Object TimeGenerated | Select-Object -Last 1)
+            }
+            if ($m.Count -eq 0) {
+                $m = @(Get-CimSafe 'Win32_ReliabilityStabilityMetrics' | Where-Object { $_ -and $null -ne $_.SystemStabilityIndex } | Sort-Object TimeGenerated | Select-Object -Last 1)
+            }
             if ($m.Count) { $stability = [math]::Round([double]$m[0].SystemStabilityIndex, 1) }
         } catch { Write-Log "CRASH stability index failed: $($_.Exception.Message)" }
     }
@@ -4480,7 +4496,8 @@ function Get-CrashReport {
         Days                = [int]$Script:CrashDays
         BlueScreenCount     = [int]$bsod.Count
         BlueScreens         = $bsod.ToArray()
-        MinidumpCount       = [int]$dumps.Count
+        MinidumpCount       = [int]$recentDumps.Count
+        MinidumpTotal       = [int]$dumps.Count
         MinidumpNewest      = $newestDump
         UnexpectedShutdowns = [int]$shutdowns
         PowerLossOrFreeze   = [int]$powerLoss
@@ -4538,10 +4555,10 @@ function Show-CrashReport {
         }
         if ($r.BlueScreenCount -gt 10) { & $add 'INFO' "  ...and $($r.BlueScreenCount - 10) more" }
     }
-    if ($r.MinidumpCount -gt 0) {
+    if ($r.MinidumpTotal -gt 0) {
         $newest = ''
-        if ($r.MinidumpNewest -is [datetime]) { $newest = " (newest: $($r.MinidumpNewest.ToString('yyyy-MM-dd HH:mm')))" }
-        & $add 'INFO' "$($r.MinidumpCount) crash dump file(s) in $env:SystemRoot\Minidump$newest - useful if you ask for help online"
+        if ($r.MinidumpNewest -is [datetime]) { $newest = ", newest: $($r.MinidumpNewest.ToString('yyyy-MM-dd HH:mm'))" }
+        & $add 'INFO' "$($r.MinidumpCount) crash dump file(s) from the last $days days ($($r.MinidumpTotal) in total$newest) in $env:SystemRoot\Minidump - useful if you ask for help online"
     }
 
     # ---- Sudden shutdowns ----
@@ -4659,12 +4676,18 @@ function Test-CrashReport {
     $fails += & $check 'Get-CrashReport returns numeric counts' {
         $r = Get-CrashReport
         if ($null -eq $r) { throw 'returned nothing' }
-        foreach ($p in 'BlueScreenCount','MinidumpCount','UnexpectedShutdowns','PowerLossOrFreeze','GpuDriverResets','WheaFatal','WheaCorrected') {
+        foreach ($p in 'BlueScreenCount','MinidumpCount','MinidumpTotal','UnexpectedShutdowns','PowerLossOrFreeze','GpuDriverResets','WheaFatal','WheaCorrected') {
             if ($r.$p -isnot [int]) { throw "$p is not a number" }
         }
+        if (-not ($r.MinidumpTotal -is [int] -and $r.MinidumpCount -le $r.MinidumpTotal)) { throw 'recent crash dumps are more than the total' }
         if (@($r.BlueScreens).Count -ne $r.BlueScreenCount) { throw 'blue screen list does not match its count' }
         if (@($r.TopCrashingApps).Count -gt 5) { throw 'more than 5 top apps' }
         Write-Host ("         {0} blue screen(s), {1} unexpected shutdown(s), {2} GPU reset(s), {3}/{4} fatal/corrected hardware error(s), stability {5}" -f $r.BlueScreenCount, $r.UnexpectedShutdowns, $r.GpuDriverResets, $r.WheaFatal, $r.WheaCorrected, $r.StabilityIndex)
+        $true
+    }
+    $fails += & $check 'hardware errors are classified by severity (.Level)' {
+        $src = (Get-Command Get-CrashReport -ErrorAction Stop).ScriptBlock.ToString()
+        if ($src -notmatch '\$e\.Level') { throw 'Get-CrashReport does not read the event level' }
         $true
     }
     $fails += & $check "advice for 0x00000116 mentions GPU"      { (Get-BugcheckAdvice '0x00000116') -match 'GPU' }
