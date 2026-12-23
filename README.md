@@ -73,7 +73,7 @@ Startup items are turned off **the same way Task Manager does it** (nothing is d
 | Appearance & Explorer | Dark mode, file extensions/hidden files, recent files, taskbar, classic right-click menu, "End task" on taskbar |
 | Apps & Bloatware | Built-in app remover (only lists apps you have), Xbox apps, background updaters/telemetry, OneDrive |
 | Windows Update | No forced restarts, exclude drivers |
-| Advanced | Terminals always as admin, block touch keyboard |
+| Advanced | Block touch keyboard |
 
 Three modes: **ask about everything**, **recommended** (auto-applies the safe ones, asks about the rest), or **express** (recommended only, no questions).
 

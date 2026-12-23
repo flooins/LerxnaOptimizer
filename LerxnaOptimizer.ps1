@@ -1576,6 +1576,14 @@ $Script:XboxApps = @(
 
 function Get-BloatServiceTargets {
     $targets = New-Object System.Collections.Generic.List[object]
+    # Game Pass / Xbox app installed: keep Gaming Services and the Xbox tasks (game installs, cloud saves).
+    # Checks Microsoft.GamingApp only: the wider Xbox app check also matches XboxIdentityProvider, which most PCs have.
+    $gamePass = $false
+    if ($Script:Sys -and $Script:Sys.Appx) {
+        $gamePass = [bool](@($Script:Sys.Appx) | Where-Object { $_.Name -eq 'Microsoft.GamingApp' })
+    }
+    $gameSvcs  = @('GamingServices', 'GameInputSvc')
+    $gameTasks = @('*Xbox*', 'XblGameSaveTask')
     $services = @(
         @{ N = 'AdobeARMservice'; L = 'Adobe Acrobat update service'; T = 'Disabled' }
         @{ N = 'AUEPLauncher';    L = 'AMD User Experience Program';  T = 'Disabled' }
@@ -1583,6 +1591,7 @@ function Get-BloatServiceTargets {
         @{ N = 'GameInputSvc';    L = 'GameInput service (to Manual)';    T = 'Manual' }
     )
     foreach ($svc in $services) {
+        if ($gamePass -and ($gameSvcs -contains $svc.N)) { continue }
         $found = Get-Service -Name $svc.N -ErrorAction SilentlyContinue
         if ($found -and $found.StartType -ne $svc.T -and $found.StartType -ne 'Disabled') {
             $targets.Add(@{ Kind = 'Service'; Name = $svc.N; Label = $svc.L; StartType = $svc.T })
@@ -1601,6 +1610,7 @@ function Get-BloatServiceTargets {
         @{ P = 'NvTmMon*';                         L = 'NVIDIA telemetry tasks' }
     )
     foreach ($p in $patterns) {
+        if ($gamePass -and ($gameTasks -contains $p.P)) { continue }
         foreach ($t in @($tasks | Where-Object { $_.TaskName -like $p.P })) {
             $targets.Add(@{ Kind = 'Task'; Name = $t.TaskName; Path = $t.TaskPath; Label = $p.L })
         }
@@ -1784,9 +1794,9 @@ function Initialize-Tweaks {
                Set-Reg 'HKCU:\Software\Microsoft\GameBar' 'AutoGameModeEnabled' 1
            } }
 
-        @{ Cat = 'Gaming'; Title = 'Disable Game DVR background recording'; Rec = $true
-           Q = 'Disable Xbox Game Bar background recording (Game DVR)?'
-           Note = "Background recording costs FPS. Use OBS/ShadowPlay/ReLive if you want clips."
+        @{ Cat = 'Gaming'; Title = 'Turn off Game Bar recording'; Rec = $true
+           Q = 'Turn off Xbox Game Bar recording completely?'
+           Note = "Turns off background recording AND manual clips (Win+Alt+R) and Game Bar screenshots, which cost FPS.`nUse OBS / NVIDIA / AMD recording instead if you want clips."
            Action = {
                Set-Reg 'HKCU:\System\GameConfigStore' 'GameDVR_Enabled' 0
                Set-Reg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR' 'AppCaptureEnabled' 0
@@ -1837,13 +1847,12 @@ function Initialize-Tweaks {
         # ---------------- PRIVACY ----------------
         @{ Cat = 'Privacy & Telemetry'; Title = 'Disable telemetry'; Rec = $true
            Q = 'Disable Windows telemetry and data collection?'
-           Note = "Turns off the DiagTrack service and the telemetry scheduled tasks.`nAlso turns off cross-device features like Nearby Sharing."
+           Note = "Turns off the DiagTrack service and the telemetry scheduled tasks."
            Action = {
                Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection' 'AllowTelemetry' 0
                Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection' 'AllowTelemetry' 0
                Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection' 'DoNotShowFeedbackNotifications' 1
                Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection' 'AllowDeviceNameInTelemetry' 0
-               Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' 'EnableCdp' 0
                Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\SQMClient\Windows' 'CEIPEnable' 0
                Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppCompat' 'AITEnable' 0
                Set-ServiceStartup 'DiagTrack' 'Disabled' -Stop
@@ -1852,6 +1861,11 @@ function Initialize-Tweaks {
                    Disable-TaskSafe $parts[0] $parts[1]
                }
            } }
+
+        @{ Cat = 'Privacy & Telemetry'; Title = 'Turn off cross-device features'
+           Q = 'Turn off cross-device features (Nearby Sharing, Continue on PC)?'
+           Note = "Nearby Sharing, 'Continue on PC' and Share across devices stop working; Phone Link may too."
+           Action = { Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' 'EnableCdp' 0 } }
 
         @{ Cat = 'Privacy & Telemetry'; Title = 'Disable activity history'; Rec = $true
            Q = 'Disable activity history (Timeline / app & file tracking)?'
@@ -1912,7 +1926,6 @@ function Initialize-Tweaks {
                Set-Reg $p 'DisableLocation' 1
                Set-Reg $p 'DisableLocationScripting' 1
                Set-Reg $p 'DisableWindowsLocationProvider' 1
-               Set-Reg $p 'DisableSensors' 1
                Set-Reg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\DeviceAccess\Global\{BFA794E4-F964-4FDB-90F6-51056BFE4B44}' 'Value' 'Deny' 'String'
                Set-Reg 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Sensor\Permissions\{BFA794E4-F964-4FDB-90F6-51056BFE4B44}' 'SensorPermissionState' 0
                Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location' 'Value' 'Deny' 'String'
@@ -2068,8 +2081,14 @@ function Initialize-Tweaks {
         # ---------------- WINDOWS UPDATE ----------------
         @{ Cat = 'Windows Update'; Title = 'No forced restarts'; Rec = $true
            Q = "Stop Windows Update from restarting your PC while you're signed in?"
-           Note = "Updates still install - you just choose when to restart.`nSettings may say 'some settings are managed by your organization'."
-           Action = { Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' 'NoAutoRebootWithLoggedOnUsers' 1 } }
+           Note = "Windows won't restart for updates between 8 AM and 2 AM, or while you're signed in.`nSettings may say 'some settings are managed by your organization'."
+           Action = {
+               Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' 'NoAutoRebootWithLoggedOnUsers' 1
+               # Active hours policy: 8 AM to 2 AM (18 h, the maximum span)
+               Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'SetActiveHours' 1
+               Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'ActiveHoursStart' 8
+               Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'ActiveHoursEnd' 2
+           } }
 
         @{ Cat = 'Windows Update'; Title = 'Exclude drivers from Windows Update'
            Q = 'Stop Windows Update from installing drivers?'
@@ -2077,14 +2096,9 @@ function Initialize-Tweaks {
            Action = { Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'ExcludeWUDriversInQualityUpdate' 1 } }
 
         # ---------------- ADVANCED ----------------
-        @{ Cat = 'Advanced (power users)'; Title = 'Terminals always as admin'; Caution = $true
-           Q = 'Make PowerShell, CMD and Windows Terminal always run as Administrator?'
-           Note = "Every terminal window will show a UAC prompt, and apps that run scripts may too.`nCan be undone from the Undo menu."
-           Action = {
-               $layers = @('HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers', 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers')
-               foreach ($exe in (Get-TerminalExes)) { foreach ($l in $layers) { Set-Reg $l $exe 'RUNASADMIN' 'String' } }
-           } }
-
+        # 'Terminals always as admin' was removed: a RUNASADMIN layer on cmd.exe / powershell.exe
+        # makes non-elevated CreateProcess calls fail (error 740), breaking scripts, dev tools and
+        # installers. Get-TerminalExes and the Undo menu repair stay so older installs can clean up.
         @{ Cat = 'Advanced (power users)'; Title = 'Block touch keyboard (TextInputHost)'; Caution = $true
            Q = 'Block the touch keyboard process (TextInputHost)?'
            Note = "WARNING: this also breaks the emoji panel (Win + .) and clipboard history (Win + V).`nDon't use on touchscreens. Can be undone from the Undo menu."
@@ -3265,6 +3279,116 @@ function Test-SmallFixes {
 }
 
 # ============================================================
+# TWEAK FIXES TESTS (misleading / risky tweaks fixed in Initialize-Tweaks
+# and Get-BloatServiceTargets). Read-only checks of the tweak list.
+# ============================================================
+function Test-TweakFixes {
+    $fail = 0
+    $check = {
+        param([bool]$Ok, [string]$Text)
+        Write-TestResult $Ok $Text
+        if ($Ok) { return 0 } else { return 1 }
+    }
+    $actText = {
+        param($Tweak)
+        if ($Tweak -and $Tweak.Action) { return [string]$Tweak.Action.ToString() }
+        return ''
+    }
+
+    try {
+        if (-not $Script:Sys) { $Script:Sys = Get-SystemProfile }
+        Initialize-Tweaks | Out-Null
+    } catch {
+        Write-TestResult $false "Tweak fixes: could not build tweak list: $($_.Exception.Message)"
+        return [int]1
+    }
+    $all = @($Script:Tweaks)
+
+    # 1) 'Terminals always as admin' is gone, but the Undo repair helper stays
+    $term = @($all | Where-Object { $_.Title -eq 'Terminals always as admin' })
+    $fail += & $check ($term.Count -eq 0) "Tweak fixes: no 'Terminals always as admin' tweak"
+    $runAs = @($all | Where-Object { (& $actText $_) -match 'RUNASADMIN' })
+    $fail += & $check ($runAs.Count -eq 0) "Tweak fixes: no tweak sets a RUNASADMIN layer"
+    $fail += & $check ([bool](Get-Command Get-TerminalExes -ErrorAction SilentlyContinue)) "Tweak fixes: Get-TerminalExes kept for Undo repair"
+
+    # 2) Location tweak no longer turns off the whole sensor platform
+    $loc = @($all | Where-Object { $_.Title -eq 'Disable location services' }) | Select-Object -First 1
+    $locText = & $actText $loc
+    $fail += & $check ([bool]$loc) "Tweak fixes: location tweak exists"
+    $fail += & $check ($locText -notmatch 'DisableSensors') "Tweak fixes: location tweak does not set DisableSensors"
+    $fail += & $check ($locText -match "'DisableLocation'") "Tweak fixes: location tweak still sets DisableLocation"
+
+    # 3) Telemetry no longer sets EnableCdp; separate opt-in cross-device tweak right after it
+    $telIdx = -1; $cdpIdx = -1
+    for ($i = 0; $i -lt $all.Count; $i++) {
+        if ($all[$i].Title -eq 'Disable telemetry') { $telIdx = $i }
+        if ($all[$i].Title -eq 'Turn off cross-device features') { $cdpIdx = $i }
+    }
+    $fail += & $check ($telIdx -ge 0) "Tweak fixes: telemetry tweak exists"
+    if ($telIdx -ge 0) {
+        $tel = $all[$telIdx]
+        $fail += & $check ((& $actText $tel) -notmatch 'EnableCdp') "Tweak fixes: telemetry tweak does not set EnableCdp"
+        $fail += & $check ([string]$tel.Note -notmatch 'cross-device') "Tweak fixes: telemetry note no longer mentions cross-device"
+        $fail += & $check ([bool]$tel.Rec) "Tweak fixes: telemetry tweak still recommended"
+    }
+    $fail += & $check ($cdpIdx -ge 0) "Tweak fixes: 'Turn off cross-device features' exists"
+    if ($cdpIdx -ge 0) {
+        $cdp = $all[$cdpIdx]
+        $fail += & $check ($cdpIdx -eq ($telIdx + 1)) "Tweak fixes: cross-device tweak comes right after telemetry"
+        $fail += & $check ($cdp.Cat -eq 'Privacy & Telemetry') "Tweak fixes: cross-device tweak is in Privacy & Telemetry"
+        $fail += & $check (-not $cdp.Rec) "Tweak fixes: cross-device tweak is not recommended"
+        $fail += & $check ((& $actText $cdp) -match "'EnableCdp' 0") "Tweak fixes: cross-device tweak sets EnableCdp 0"
+        $fail += & $check ([string]$cdp.Note -match 'Nearby Sharing') "Tweak fixes: cross-device tweak note warns about Nearby Sharing"
+    }
+
+    # 4) Game DVR tweak text says it turns off manual clips too
+    $dvr = @($all | Where-Object { (& $actText $_) -match 'AllowGameDVR' }) | Select-Object -First 1
+    $fail += & $check ([bool]$dvr) "Tweak fixes: Game Bar recording tweak exists"
+    if ($dvr) {
+        $fail += & $check ([string]$dvr.Q -match 'completely') "Tweak fixes: Game Bar question says 'completely'"
+        $fail += & $check ([string]$dvr.Note -match 'Win\+Alt\+R') "Tweak fixes: Game Bar note mentions manual clips (Win+Alt+R)"
+        $fail += & $check ((& $actText $dvr) -match 'GameDVR_Enabled') "Tweak fixes: Game Bar tweak action unchanged"
+    }
+
+    # 5) No forced restarts also sets active hours, never AUOptions
+    $nfr = @($all | Where-Object { $_.Title -eq 'No forced restarts' }) | Select-Object -First 1
+    $nfrText = & $actText $nfr
+    $fail += & $check ([bool]$nfr) "Tweak fixes: 'No forced restarts' exists"
+    $fail += & $check ($nfrText -match 'NoAutoRebootWithLoggedOnUsers') "Tweak fixes: no-restart tweak keeps NoAutoRebootWithLoggedOnUsers"
+    $fail += & $check ($nfrText -match "'SetActiveHours' 1") "Tweak fixes: no-restart tweak sets SetActiveHours 1"
+    $fail += & $check ($nfrText -match "'ActiveHoursStart' 8") "Tweak fixes: no-restart tweak sets ActiveHoursStart 8"
+    $fail += & $check ($nfrText -match "'ActiveHoursEnd' 2") "Tweak fixes: no-restart tweak sets ActiveHoursEnd 2"
+    $fail += & $check ($nfrText -notmatch 'AUOptions') "Tweak fixes: no-restart tweak does not set AUOptions"
+    if ($nfr) { $fail += & $check ([string]$nfr.Note -match '8 AM and 2 AM') "Tweak fixes: no-restart note explains active hours" }
+
+    # 6) Get-BloatServiceTargets keeps Game Pass pieces when the Xbox app is installed
+    $savedSys = $Script:Sys
+    try {
+        $Script:Sys = @{ Appx = @([pscustomobject]@{ Name = 'Microsoft.GamingApp' }) }
+        $gp = @(Get-BloatServiceTargets)
+        $gpBad = @($gp | Where-Object {
+            ($_.Kind -eq 'Service' -and ($_.Name -eq 'GamingServices' -or $_.Name -eq 'GameInputSvc')) -or
+            ($_.Kind -eq 'Task' -and ($_.Label -eq 'Xbox background tasks' -or $_.Label -eq 'Xbox game save sync task'))
+        })
+        $fail += & $check ($gpBad.Count -eq 0) "Tweak fixes: with Game Pass installed, Gaming Services and Xbox tasks are kept"
+
+        $Script:Sys = $null
+        $ok = $true
+        try { $null = @(Get-BloatServiceTargets) } catch { $ok = $false }
+        $fail += & $check $ok "Tweak fixes: Get-BloatServiceTargets works with no PC scan"
+    } catch {
+        $fail += & $check $false "Tweak fixes: Get-BloatServiceTargets check failed: $($_.Exception.Message)"
+    } finally {
+        $Script:Sys = $savedSys
+    }
+    $fn = Get-Command Get-BloatServiceTargets -ErrorAction SilentlyContinue
+    $fnText = if ($fn) { [string]$fn.ScriptBlock.ToString() } else { '' }
+    $fail += & $check ($fnText -match "Microsoft\.GamingApp" -and $fnText -notmatch 'HasXbox') "Tweak fixes: Game Pass check uses Microsoft.GamingApp, not HasXbox"
+
+    return [int]$fail
+}
+
+# ============================================================
 # SELF-TEST (run by GitHub Actions on a real Windows machine)
 #   -SelfTest              : scan + preview every tweak, change nothing
 #   -SelfTest -RoundTrip   : also APPLY every tweak, UNDO it, and check
@@ -3402,6 +3526,7 @@ function Invoke-SelfTest {
     Write-Host "== Feature tests ==" -ForegroundColor White
     $failures += [int](Test-MemoryIntegrityTweak)
     $failures += [int](Test-SmallFixes)
+    $failures += [int](Test-TweakFixes)
 
     Write-Host ""
     if ($failures -eq 0) { Write-Host "SELF-TEST PASSED" -ForegroundColor Green; return 0 }
