@@ -68,8 +68,8 @@ Startup items are turned off **the same way Task Manager does it** (nothing is d
 |---|---|
 | Fix problems found on your PC | Only shows up when something is broken: turns Windows Update, Microsoft Defender, UAC and essential services (audio, Wi-Fi, Bluetooth, printing) back on after other "debloat" tools turned them off |
 | Performance | Automatic cleanup (Storage Sense), visual effects, High / Ultimate Performance plan, hibernation, Fast Startup, SysMain, search indexing, background apps, Delivery Optimization, faster shutdown, BSOD auto-restart |
-| Gaming | Game Mode, Game Bar recording off, game/audio priority, HAGS, Memory Integrity off (optional), mouse acceleration off, Sticky Keys popup off, games on the fast GPU (hybrid-graphics laptops), optimizations for windowed games (Windows 11) |
-| Privacy & Telemetry | Telemetry + DiagTrack + telemetry tasks, cross-device features (optional), activity history, advertising ID, typing data, Cortana/Bing search, Recall/Copilot, location, error reporting, Edge background |
+| Gaming | Game Mode, Game Bar recording off, game/audio priority, HAGS, Memory Integrity off (optional), mouse acceleration off, Sticky Keys popup off, games on the fast GPU (hybrid-graphics laptops), optimizations for windowed games (Windows 11), Wi-Fi and USB power saving off while plugged in |
+| Privacy & Telemetry | Telemetry + DiagTrack + telemetry tasks, cross-device features (optional), activity history, advertising ID, typing data, Cortana/Bing search, Recall/Copilot, location, error reporting, Edge background, Chrome/Brave background (optional) |
 | Ads, Tips & Suggestions | Start/lock screen/Settings ads, auto-installed apps, Widgets/News |
 | Appearance & Explorer | Dark mode, file extensions/hidden files, recent files, taskbar, classic right-click menu, "End task" on taskbar |
 | Apps & Bloatware | Built-in app remover (only lists apps you have), Xbox apps, background updaters/telemetry, OneDrive |
@@ -89,6 +89,8 @@ The PC report also checks:
 - **Security**: antivirus and firewall on, virus definitions up to date, UAC on, last Windows update, pending restart
 - **Is your Windows still supported?**: warns when your Windows version no longer gets security updates, and on Windows 10 shows what stands between your PC and Windows 11 (TPM, UEFI, Secure Boot, CPU)
 - **Monitor refresh rate**: warns when a monitor runs slower than it can (for example 60 Hz on a 144 Hz screen)
+- **CPU slowed down**: notes when heat or a power limit kept the processor below full speed
+- **Games on a hard disk**: tells you when your Steam, Epic or Xbox games sit on a slow hard disk, whether an SSD has room for them, and how to move them
 - **Devices with problems**: missing or broken drivers, in plain English
 - **Game readiness**: Secure Boot and TPM (needed by some anti-cheats), Memory Integrity, missing page file
 - **Laptop battery wear**
@@ -97,9 +99,10 @@ The PC report also checks:
 - **Tweaks Windows changed back** after an update
 
 ### 6. PC check-up (option 9)
-- **Why is my PC slow right now?**: measures which programs use the CPU and disk for a few seconds and explains them in plain words (Defender scanning, Windows Update installing, Search indexing, RAM full...), and can close apps you pick (never Windows, antivirus, anti-cheat or driver programs)
+- **Why is my PC slow right now?**: measures which programs use the CPU and disk for a few seconds and explains them in plain words (Defender scanning, Windows Update installing, Search indexing, RAM full...), and can close apps you pick (never Windows, antivirus, anti-cheat or driver programs). It also spots CPU throttling and too many overlays/recorders running at once
 - **Why am I lagging?**: Wi-Fi or cable, signal strength, 2.4 vs 5 GHz, slow cable links, VPNs, background downloads, and (if you agree) a ping test that shows whether lag comes from your Wi-Fi/router or your internet
 - **Fix games that won't start**: finds missing or outdated Visual C++ runtimes (the "MSVCP140.dll was not found" errors) and installs them
+- **Why won't my PC sleep? / What woke it up?**: shows which apps or drivers keep the PC awake, what woke it recently, scheduled wake timers and which devices may wake it, and can stop a device you pick from waking the PC (undoable)
 - **Crash and freeze report**: blue screens with what they usually mean, sudden shutdowns, GPU driver resets, hardware errors and the apps that crash most
 - **Where did my disk space go?**: biggest folders, game libraries, Windows.old, hibernation file and largest programs, with advice, plus safe Windows.old removal
 - **Update my apps**: updates the apps you pick with winget (Windows' built-in app updater)

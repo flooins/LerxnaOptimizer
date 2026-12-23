@@ -1,5 +1,5 @@
 # ============================================================
-#            Lerxna Optimizer v2.3 - Windows Setup Script
+#            Lerxna Optimizer v2.4 - Windows Setup Script
 #                    Run as Administrator
 # ============================================================
 #  Usage
@@ -9,6 +9,15 @@
 #   .\LerxnaOptimizer.ps1 -SelfTest   automated test, used by GitHub
 #                                     Actions (add -RoundTrip to apply
 #                                     every tweak, undo it and verify)
+#
+#  What's new in v2.4
+#   - PC check-up: "Why won't my PC sleep? / What woke it up?"
+#   - PC report: CPU slowed by heat or power limits, games on a hard disk
+#   - Slow PC check: throttling and overlays/recorders running at once
+#   - New tweaks: Wi-Fi + USB power saving off while plugged in,
+#     Chrome/Brave background apps off
+#   - Fixes: Defender wording, Wi-Fi signal/band, Windows 10 paths,
+#     fewer runtime warnings, safer "close apps", self-test cleanup
 #
 #  What's new in v2.3
 #   - PC check-up: "Why is my PC slow right now?", "Why am I
@@ -133,7 +142,7 @@ if ($SelfTest) {
 }
 
 $ProgressPreference = 'SilentlyContinue'
-try { $Host.UI.RawUI.WindowTitle = 'Lerxna Optimizer v2.3' } catch {}
+try { $Host.UI.RawUI.WindowTitle = 'Lerxna Optimizer v2.4' } catch {}
 # Make the window wide enough for the tables (silently ignored where not possible, e.g. Windows Terminal)
 try {
     $raw = $Host.UI.RawUI
@@ -146,7 +155,7 @@ try {
 # ------------------------------------------------------------
 # Globals
 # ------------------------------------------------------------
-$Script:Version   = '2.3'
+$Script:Version   = '2.4'
 $Script:DataDir   = Join-Path $env:ProgramData 'LerxnaOptimizer'
 try { New-Item -ItemType Directory -Path $Script:DataDir -Force -ErrorAction Stop | Out-Null }
 catch {
@@ -2039,7 +2048,7 @@ function Initialize-Tweaks {
            Action = { Invoke-RepairWindowsUpdate } }
 
         @{ Cat = 'Fix problems found on your PC'; Title = 'Turn Microsoft Defender back on'; Rec = $true; Show = [bool]$repair.Defender; NoRoundTrip = $true
-           Q = 'Turn Microsoft Defender (antivirus) back on?'
+           Q = 'Remove the policy that turns off all or part of Microsoft Defender (antivirus)?'
            Note = "A policy turns off all or part of Microsoft Defender, and no other antivirus is running.`nDefender may need a restart to turn back on. If Tamper Protection blocks the change, turn it on in Windows Security.$(Format-RepairFound $repair.DefenderPolicies)"
            Action = { Invoke-RepairDefender } }
 
@@ -2191,7 +2200,7 @@ function Initialize-Tweaks {
         @{ Cat = 'Gaming'; Title = 'Stop Windows powering down Wi-Fi and USB while plugged in'; Rec = $true
            Show = [bool](Test-PowerSavingAvailable)
            Q = 'Stop Windows putting Wi-Fi and USB devices to sleep to save power while plugged in?'
-           Note = "Fixes Wi-Fi lag spikes, controllers or headsets dropping out, and mice or keyboards falling asleep.`nOnly the plugged-in settings of your power plan change - battery settings stay the same."
+           Note = "Can fix Wi-Fi lag spikes, controllers or headsets dropping out, and mice or keyboards falling asleep.`nOnly the plugged-in settings of your power plan change - battery settings stay the same."
            Action = { Invoke-PowerSavingTweak } }
 
         @{ Cat = 'Gaming'; Title = 'Hardware-accelerated GPU scheduling'; Reboot = $true
@@ -2364,7 +2373,7 @@ function Initialize-Tweaks {
                Set-Reg $e 'HideFirstRunExperience' 1
            } }
 
-        @{ Cat = 'Privacy & Telemetry'; Title = 'Stop Chrome and Brave running in the background after you close them'
+        @{ Cat = 'Privacy & Telemetry'; Title = 'Stop Chrome and Brave running in the background'
            Show = [bool]((Test-BrowserInstalled 'chrome') -or (Test-BrowserInstalled 'brave')); Rec = $false
            Q = 'Stop Google Chrome / Brave keeping apps running in the background after you close the browser?'
            Note = "Turns off their background mode, so closing the last window really closes them.`nChrome/Brave will then show 'Managed by your organization' in their menu - that's how browser settings like this work. Undo removes it.`nDiscord has its own 'Minimize to tray' setting (Discord Settings > Windows Settings)."
@@ -6663,7 +6672,7 @@ function Invoke-CheckupMenu {
         Section "PC Check-up"
         $hasOld = $false
         try { $hasOld = [bool](Test-WindowsOldExists) } catch {}
-        $valid = @('0', '1', '2', '4', '5', '6', '7', 'S', 'N', 'G')
+        $valid = @('0', '1', '2', '4', '5', '6', '7', 'S', 'N', 'G', 'W')
         Write-Host "   [1] Crash and freeze report (blue screens, freezes, crashing apps)"
         Write-Host "   [2] Where did my disk space go?"
         if ($hasOld) {
@@ -6677,6 +6686,7 @@ function Invoke-CheckupMenu {
         Write-Host "   [S] Why is my PC slow right now?"
         Write-Host "   [N] Why am I lagging? (network check)"
         Write-Host "   [G] Fix games that won't start (Visual C++ / DirectX)"
+        Write-Host "   [W] Why won't my PC sleep? / What woke it up?"
         Write-Host "   [0] Back"
         $c = Read-Choice "Choose:" $valid
         switch ($c) {
@@ -6691,6 +6701,7 @@ function Invoke-CheckupMenu {
             'S' { Invoke-Safely -Name 'Slow PC check'      -Block { Show-SlowNow } }
             'N' { Invoke-Safely -Name 'Network check'      -Block { Invoke-NetworkCheck } }
             'G' { Invoke-Safely -Name 'Game runtimes'      -Block { Invoke-RuntimeFix } }
+            'W' { Invoke-Safely -Name 'Sleep check'        -Block { Invoke-SleepCheck } }
         }
         if (-not $Script:NonInteractive) { try { Read-Host "`n  Press Enter to go back to the check-up menu" | Out-Null } catch {} }
     }
@@ -6700,7 +6711,7 @@ function Invoke-CheckupMenu {
 # non-interactive mode it returns straight away without doing anything.
 function Test-CheckupMenu {
     $fail = 0
-    foreach ($fn in @('Show-SlowNow', 'Invoke-NetworkCheck', 'Invoke-RuntimeFix',
+    foreach ($fn in @('Show-SlowNow', 'Invoke-NetworkCheck', 'Invoke-RuntimeFix', 'Invoke-SleepCheck',
                       'Show-CrashReport', 'Show-SpaceReport', 'Test-WindowsOldExists', 'Invoke-RemoveWindowsOld',
                       'Invoke-AppUpdates', 'Invoke-DriftCheck', 'Show-PerfComparison', 'Reset-PerfBaseline', 'Invoke-Safely')) {
         $ok = [bool](Get-Command $fn -CommandType Function -ErrorAction SilentlyContinue)
@@ -9784,7 +9795,7 @@ function Test-ThrottleVirtualMachine {
         $cs = Get-CimSafe 'Win32_ComputerSystem' | Where-Object { $_ } | Select-Object -First 1
         if ($cs) {
             $id = "$([string]$cs.Manufacturer) | $([string]$cs.Model)"
-            $vm = [bool]($id -match 'Virtual Machine|VMware|VirtualBox|innotek|QEMU|KVM|Xen|Parallels|Bochs|Amazon EC2|Google Compute')
+            $vm = [bool]($id -match 'Virtual Machine|VMware|VirtualBox|innotek|QEMU|\bKVM\b|^Xen\b|HVM domU|Parallels|Bochs|Amazon EC2|Google Compute')
         }
     } catch { $vm = $false }
     $Script:ThrottleIsVM = $vm
@@ -10664,7 +10675,7 @@ function Test-GameDriveCheck {
     }
 
     # ---- Chrome / Brave background tweak ----
-    $title = 'Stop Chrome and Brave running in the background after you close them'
+    $title = 'Stop Chrome and Brave running in the background'
     try {
         if (-not $Script:Sys) { $Script:Sys = Get-SystemProfile }
         Initialize-Tweaks | Out-Null
@@ -11796,7 +11807,7 @@ while ($running) {
     Write-Host "   [7] Show my PC scan again"
     if ($Script:Preview) { Write-Host "   [8] Preview mode: ON  (nothing is being changed - pick 8 to turn it off)" -ForegroundColor Cyan }
     else                 { Write-Host "   [8] Preview mode: OFF (turn on to see what would change without changing anything)" }
-    Write-Host "   [9] PC check-up (slow PC, lag, crashes, disk space, app updates, games that won't start)"
+    Write-Host "   [9] PC check-up (slow PC, lag, sleep, crashes, disk space, app updates, games)"
     Write-Host "   [0] Finish & exit"
     $choice = Read-Choice "Choose [0-9]:" @('0', '1', '2', '3', '4', '5', '6', '7', '8', '9')
 
