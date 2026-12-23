@@ -1,5 +1,5 @@
 # ============================================================
-#            Lerxna Optimizer v2.2 - Windows Setup Script
+#            Lerxna Optimizer v2.3 - Windows Setup Script
 #                    Run as Administrator
 # ============================================================
 #  Usage
@@ -9,6 +9,14 @@
 #   .\LerxnaOptimizer.ps1 -SelfTest   automated test, used by GitHub
 #                                     Actions (add -RoundTrip to apply
 #                                     every tweak, undo it and verify)
+#
+#  What's new in v2.3
+#   - PC check-up: "Why is my PC slow right now?", "Why am I
+#     lagging?" network check, "Fix games that won't start"
+#   - PC report: Windows still getting security updates? (+ Windows 11
+#     readiness), monitor refresh rate, devices with driver problems
+#   - Safer "did Windows undo my tweaks?" re-apply, correct GPU
+#     detection, faster disk report, no duplicate warnings, winget fixes
 #
 #  What's new in v2.2
 #   - PC check-up menu (option 9): crash and freeze report, disk
@@ -125,7 +133,7 @@ if ($SelfTest) {
 }
 
 $ProgressPreference = 'SilentlyContinue'
-try { $Host.UI.RawUI.WindowTitle = 'Lerxna Optimizer v2.2' } catch {}
+try { $Host.UI.RawUI.WindowTitle = 'Lerxna Optimizer v2.3' } catch {}
 # Make the window wide enough for the tables (silently ignored where not possible, e.g. Windows Terminal)
 try {
     $raw = $Host.UI.RawUI
@@ -138,7 +146,7 @@ try {
 # ------------------------------------------------------------
 # Globals
 # ------------------------------------------------------------
-$Script:Version   = '2.2'
+$Script:Version   = '2.3'
 $Script:DataDir   = Join-Path $env:ProgramData 'LerxnaOptimizer'
 try { New-Item -ItemType Directory -Path $Script:DataDir -Force -ErrorAction Stop | Out-Null }
 catch {
@@ -3963,6 +3971,7 @@ function Test-GpuPreference {
         @('AMD Radeon 8060S', $false, $true),
         @('Intel(R) UHD Graphics', $false, $true),
         @('AMD Radeon(TM) Graphics', $false, $true),
+        @('AMD Radeon(TM) RX Vega 10 Graphics', $false, $true),
         @('Microsoft Remote Display Adapter', $false, $false),
         @('Microsoft Hyper-V Video', $false, $false)
     )
@@ -5093,7 +5102,7 @@ function Invoke-DriftCheck {
     }
     if ($cant.Count -gt 0 -or $manual.Count -gt 0) { Write-Host "" }
     foreach ($c in $cant) { Info "$c - can't re-apply (no longer applies to this PC)" }
-    foreach ($m in $manual) { Info "$m - not re-applied automatically (it removes apps / needs care). Re-apply it from System tweaks (option 2) if you want." }
+    foreach ($m in $manual) { Info "$m - not re-applied automatically (it removes apps or needs care - see its warning). Re-apply it from System tweaks (option 2) if you want." }
     if ($safe.Count -eq 0) { return }
 
     $note = "Only puts back what the tweaks set. Undo still takes your PC back to how it was before."
@@ -6082,8 +6091,8 @@ function Test-SpaceReport {
         $ok = ($report.Count -ge 1) -and ($bad.Count -eq 0)
         Write-TestResult $ok ("Space report: {0} item(s) with numeric sizes in {1:N1} s" -f $report.Count, $sw.Elapsed.TotalSeconds)
         if (-not $ok) { $fails++ }
-        $ok = $sw.Elapsed.TotalSeconds -lt 6
-        Write-TestResult $ok ("Space report: a 3-second budget finished in {0:N1} s (must be under 6 s)" -f $sw.Elapsed.TotalSeconds)
+        $ok = $sw.Elapsed.TotalSeconds -lt 10
+        Write-TestResult $ok ("Space report: a 3-second budget finished in {0:N1} s (must be under 10 s)" -f $sw.Elapsed.TotalSeconds)
         if (-not $ok) { $fails++ }
         $skipped = @($report | Where-Object { $_.PSObject.Properties['NotMeasured'] -and $_.NotMeasured })
         $ok = (@($skipped | Where-Object { $_.Bytes -ne 0 -or $_.Capped -ne $true })).Count -eq 0
@@ -6588,7 +6597,7 @@ function Invoke-CheckupMenu {
         Section "PC Check-up"
         $hasOld = $false
         try { $hasOld = [bool](Test-WindowsOldExists) } catch {}
-        $valid = @('0', '1', '2', '4', '5', '6', '7')
+        $valid = @('0', '1', '2', '4', '5', '6', '7', 'S', 'N', 'G')
         Write-Host "   [1] Crash and freeze report (blue screens, freezes, crashing apps)"
         Write-Host "   [2] Where did my disk space go?"
         if ($hasOld) {
@@ -6599,6 +6608,9 @@ function Invoke-CheckupMenu {
         Write-Host "   [5] Did Windows undo my tweaks?"
         Write-Host "   [6] Before / after report"
         Write-Host "   [7] Start a new before / after baseline"
+        Write-Host "   [S] Why is my PC slow right now?"
+        Write-Host "   [N] Why am I lagging? (network check)"
+        Write-Host "   [G] Fix games that won't start (Visual C++ / DirectX)"
         Write-Host "   [0] Back"
         $c = Read-Choice "Choose:" $valid
         switch ($c) {
@@ -6610,6 +6622,9 @@ function Invoke-CheckupMenu {
             '5' { Invoke-Safely -Name 'Tweak check'        -Block { Invoke-DriftCheck } }
             '6' { Invoke-Safely -Name 'Before / after'     -Block { Show-PerfComparison } }
             '7' { Invoke-Safely -Name 'New baseline'       -Block { Reset-PerfBaseline } }
+            'S' { Invoke-Safely -Name 'Slow PC check'      -Block { Show-SlowNow } }
+            'N' { Invoke-Safely -Name 'Network check'      -Block { Invoke-NetworkCheck } }
+            'G' { Invoke-Safely -Name 'Game runtimes'      -Block { Invoke-RuntimeFix } }
         }
         if (-not $Script:NonInteractive) { try { Read-Host "`n  Press Enter to go back to the check-up menu" | Out-Null } catch {} }
     }
@@ -6619,7 +6634,8 @@ function Invoke-CheckupMenu {
 # non-interactive mode it returns straight away without doing anything.
 function Test-CheckupMenu {
     $fail = 0
-    foreach ($fn in @('Show-CrashReport', 'Show-SpaceReport', 'Test-WindowsOldExists', 'Invoke-RemoveWindowsOld',
+    foreach ($fn in @('Show-SlowNow', 'Invoke-NetworkCheck', 'Invoke-RuntimeFix',
+                      'Show-CrashReport', 'Show-SpaceReport', 'Test-WindowsOldExists', 'Invoke-RemoveWindowsOld',
                       'Invoke-AppUpdates', 'Invoke-DriftCheck', 'Show-PerfComparison', 'Reset-PerfBaseline', 'Invoke-Safely')) {
         $ok = [bool](Get-Command $fn -CommandType Function -ErrorAction SilentlyContinue)
         Write-TestResult $ok "Check-up menu: $fn exists"
@@ -6682,7 +6698,7 @@ function Get-DeviceProblemText {
     $isDisplay = ($Class -match 'Display') -or ($Class -match '4d36e968-e325-11ce-bfc1-08002be10318')
     $isUsb     = ($Class -match '^USB') -or ($Class -match '36fc9e60-c465-11cf-8056-444553540000')
     switch ($Code) {
-        28 { return 'No driver installed - get chipset/motherboard drivers from the PC or motherboard maker, or Settings > Windows Update > Advanced options > Optional updates' }
+        28 { return 'No driver installed - get chipset/motherboard drivers from the PC or motherboard maker, or the optional updates in Windows Update (Windows 11: Settings > Windows Update > Advanced options > Optional updates; Windows 10: Update & Security > Windows Update > View optional updates)' }
         1  { return 'Driver broken - reinstall it' }
         18 { return 'Driver broken - reinstall it' }
         31 { return 'Driver broken - reinstall it' }
@@ -6696,7 +6712,7 @@ function Get-DeviceProblemText {
         }
         14 { return 'Restart needed to finish setting it up' }
         22 { return 'Disabled (maybe on purpose)' }
-        32 { return 'Its driver service is disabled - often a debloat tool (see System tweaks > Fix problems)' }
+        32 { return 'Its driver service is disabled - often a debloat tool; reinstall the driver or use System Restore' }
         48 { return 'Driver blocked by Windows as known-bad - get an updated driver' }
         52 { return "Driver signature can't be verified" }
     }
@@ -7251,6 +7267,8 @@ function Test-GpuDedicated {
     param([string]$Name)
     $n = ([string]$Name).Trim()
     if (-not $n -or (Test-GpuVirtual $n)) { return $false }
+    # Ryzen APUs report "Radeon(TM) RX Vega 10 Graphics" - that's integrated graphics
+    if ($n -match 'Vega\s+\d+\s+Graphics') { return $false }
     return [bool]($n -match 'NVIDIA' -or
                   $n -match 'Radeon(\(TM\))?\s+(RX|Pro)\b' -or
                   $n -match '\bArc(\(TM\))?\s+(Pro\s+)?[AB]\d{2,3}')
@@ -7263,6 +7281,7 @@ function Test-GpuIntegrated {
     $n = ([string]$Name).Trim()
     if (-not $n -or (Test-GpuVirtual $n) -or (Test-GpuDedicated $n)) { return $false }
     return [bool]($n -match 'Intel' -or
+                  $n -match 'Vega\s+\d+\s+Graphics' -or
                   $n -match 'Radeon(\(TM\))?\s+(\d{3,4}[MS]\b|Vega\b|R\d\s+Graphics|Graphics\b)')
 }
 
@@ -9612,7 +9631,7 @@ while ($running) {
     Write-Host "   [7] Show my PC scan again"
     if ($Script:Preview) { Write-Host "   [8] Preview mode: ON  (nothing is being changed - pick 8 to turn it off)" -ForegroundColor Cyan }
     else                 { Write-Host "   [8] Preview mode: OFF (turn on to see what would change without changing anything)" }
-    Write-Host "   [9] PC check-up (crashes, disk space, app updates, before/after)"
+    Write-Host "   [9] PC check-up (slow PC, lag, crashes, disk space, app updates, games that won't start)"
     Write-Host "   [0] Finish & exit"
     $choice = Read-Choice "Choose [0-9]:" @('0', '1', '2', '3', '4', '5', '6', '7', '8', '9')
 

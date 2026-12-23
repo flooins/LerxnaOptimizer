@@ -87,6 +87,9 @@ The PC report also checks:
 - **GPU driver age**: warns if it's over a year old, or if no real driver is installed
 - **RAM speed**: warns if your RAM runs slower than it's rated for (XMP / EXPO turned off in the BIOS)
 - **Security**: antivirus and firewall on, virus definitions up to date, UAC on, last Windows update, pending restart
+- **Is your Windows still supported?**: warns when your Windows version no longer gets security updates, and on Windows 10 shows what stands between your PC and Windows 11 (TPM, UEFI, Secure Boot, CPU)
+- **Monitor refresh rate**: warns when a monitor runs slower than it can (for example 60 Hz on a 144 Hz screen)
+- **Devices with problems**: missing or broken drivers, in plain English
 - **Game readiness**: Secure Boot and TPM (needed by some anti-cheats), Memory Integrity, missing page file
 - **Laptop battery wear**
 - **Crashes**: blue screens, hard freezes and hardware errors in the last 30 days
@@ -94,15 +97,18 @@ The PC report also checks:
 - **Tweaks Windows changed back** after an update
 
 ### 6. PC check-up (option 9)
+- **Why is my PC slow right now?**: measures which programs use the CPU and disk for a few seconds and explains them in plain words (Defender scanning, Windows Update installing, Search indexing, RAM full...), and can close apps you pick (never Windows, antivirus, anti-cheat or driver programs)
+- **Why am I lagging?**: Wi-Fi or cable, signal strength, 2.4 vs 5 GHz, slow cable links, VPNs, background downloads, and (if you agree) a ping test that shows whether lag comes from your Wi-Fi/router or your internet
+- **Fix games that won't start**: finds missing or outdated Visual C++ runtimes (the "MSVCP140.dll was not found" errors) and installs them
 - **Crash and freeze report**: blue screens with what they usually mean, sudden shutdowns, GPU driver resets, hardware errors and the apps that crash most
 - **Where did my disk space go?**: biggest folders, game libraries, Windows.old, hibernation file and largest programs, with advice, plus safe Windows.old removal
 - **Update my apps**: updates the apps you pick with winget (Windows' built-in app updater)
-- **Did Windows undo my tweaks?**: big Windows updates often change settings back; this shows which ones and re-applies them
+- **Did Windows undo my tweaks?**: big Windows updates often change settings back; this shows which ones and lets you pick which to re-apply (tweaks that remove apps or need care are never re-applied automatically)
 - **Before / after report**: startup items, boot time, RAM in use and free space compared with your first run
 
 ### 7. Safety
 - **Preview mode** (`Preview-LerxnaOptimizer.bat`, `-Preview`, or option 8 in the menu): see every change before it happens
-- **Every tweak can be undone on its own**. Before changing anything, the old value of every registry setting, service, scheduled task and power setting is saved. The Undo menu lists each tweak you applied, so you can undo all of them, pick some, or preview what undoing would do. The only things that can't be undone automatically (uninstalled apps, OneDrive, removing Windows.old, app updates) are labelled clearly.
+- **Every tweak can be undone on its own**. Before changing anything, the old value of every registry setting, service, scheduled task and power setting is saved. The Undo menu lists each tweak you applied, so you can undo all of them, pick some, or preview what undoing would do. The only things that can't be undone automatically (uninstalled apps, OneDrive, removing Windows.old) are labelled clearly; app updates and Visual C++ runtime installs are one-way too and say so before they run.
 - Offers to create a **System Restore point** before anything changes
 - Everything is logged to `C:\ProgramData\LerxnaOptimizer\`
 
