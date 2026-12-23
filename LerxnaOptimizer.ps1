@@ -1263,7 +1263,7 @@ function Get-SystemProfile {
     $s.GPUs = @(Get-CimSafe 'Win32_VideoController' | ForEach-Object { $_.Name } | Where-Object { $_ })
     $s.HasNvidia    = [bool]($s.GPUs -match 'NVIDIA')
     $s.HasAMDGpu    = [bool]($s.GPUs -match 'AMD|Radeon')
-    $s.HasDedicated = [bool]($s.GPUs -match 'NVIDIA|Radeon RX|Radeon Pro|Arc')
+    $s.HasDedicated = [bool](@($s.GPUs | Where-Object { Test-GpuDedicated $_ }).Count)
 
     # System drive
     $s.DiskType = 'Unknown'
@@ -2005,11 +2005,11 @@ function Initialize-Tweaks {
                     else { "Helps on hard drives, does very little on SSDs." }
 
     # Hybrid-graphics laptop (integrated + dedicated GPU): find games that may run on the slow GPU
-    $iGpuCount = @($s.GPUs | Where-Object { $_ -match 'Intel|Radeon\(TM\) Graphics|Radeon Graphics|Vega|780M|680M|890M' }).Count
+    $iGpuCount = @($s.GPUs | Where-Object { Test-GpuIntegrated $_ }).Count
     $hybrid    = [bool]($s.IsLaptop -and $s.HasDedicated -and $iGpuCount -ge 1 -and $s.Build -ge 17763)
     $games     = @()
     if ($hybrid) { $games = @(Get-DetectedGames) }
-    $dGpuName  = @($s.GPUs | Where-Object { $_ -match 'NVIDIA|Radeon RX|Radeon Pro|Arc' }) | Select-Object -First 1
+    $dGpuName  = @($s.GPUs | Where-Object { Test-GpuDedicated $_ }) | Select-Object -First 1
     if (-not $dGpuName) { $dGpuName = 'dedicated graphics card' }
     $gameNames = (@($games | Select-Object -First 8 | ForEach-Object { [System.IO.Path]::GetFileName($_) }) -join ', ')
     if ($games.Count -gt 8) { $gameNames += ", and $($games.Count - 8) more" }
@@ -2208,9 +2208,12 @@ function Initialize-Tweaks {
                if ($list.Count -eq 0) { Info 'No games found.'; return }
                foreach ($exe in $list) {
                    $cur = Get-RegValue $k $exe
-                   # Only change games set to "Let Windows decide" (0) / "Power saving" (1) or not set at all
-                   if ($null -eq $cur -or ([string]$cur -match '^GpuPreference=[01];$')) {
-                       Set-Reg $k $exe 'GpuPreference=2;' 'String'
+                   # Only change games set to "Let Windows decide" (GpuPreference=0) or with no
+                   # GPU choice at all. A user's own "Power saving" (1) / "High performance" (2)
+                   # is left alone. Other pairs in the value (e.g. SwapEffectUpgradeEnable=1;) are kept.
+                   $pref = Get-DxSetting ([string]$cur) 'GpuPreference'
+                   if ($null -eq $pref -or $pref -eq '0') {
+                       Set-Reg $k $exe (Set-DxGlobalSetting ([string]$cur) 'GpuPreference' '2') 'String'
                    }
                }
            } }
@@ -3816,19 +3819,6 @@ function Test-TweakFixes {
 # ============================================================
 $Script:GpuExeExclude = 'unins|crash|redist|setup|launcher|EasyAntiCheat|BattlEye|UnityCrashHandler|dxsetup|vc_redist|vcredist|dotnet|helper|report'
 
-# Library folders listed in Steam's libraryfolders.vdf text
-function Get-GpuSteamLibraries {
-    param([string]$VdfText)
-    $out = New-Object System.Collections.Generic.List[string]
-    if (-not $VdfText) { return }
-    $opts = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
-    foreach ($m in [regex]::Matches($VdfText, '"path"\s+"([^"]+)"', $opts)) {
-        $p = $m.Groups[1].Value -replace '\\\\', '\'
-        if ($p -and -not $out.Contains($p)) { $out.Add($p) }
-    }
-    return $out.ToArray()
-}
-
 # Full paths of installed games: Windows' own game detection + Steam libraries
 function Get-DetectedGames {
     $cands = New-Object System.Collections.Generic.List[string]
@@ -3853,38 +3843,29 @@ function Get-DetectedGames {
         }
     } catch {}
 
-    # 2) Steam games
+    # 2) Steam games: big .exe files in each game folder, one folder down, and in the
+    #    Unreal Engine spot <game>\Binaries\Win64 or <game>\<Project>\Binaries\Win64
     try {
-        $steam = [string](Get-RegValue 'HKCU:\Software\Valve\Steam' 'SteamPath')
-        if ($steam) {
-            $steam = $steam.Replace('/', '\').TrimEnd('\')
-            $libs = New-Object System.Collections.Generic.List[string]
-            $libs.Add($steam)
-            $vdf = "$steam\steamapps\libraryfolders.vdf"
-            if (Test-FileExists $vdf) {
-                $text = ''
-                try { $text = [System.IO.File]::ReadAllText($vdf) } catch {}
-                foreach ($l in @(Get-GpuSteamLibraries $text)) {
-                    $l = ([string]$l).Replace('/', '\').TrimEnd('\')
-                    if ($l -and -not ($libs -contains $l)) { $libs.Add($l) }
-                }
-            }
-            foreach ($lib in $libs) {
-                try {
-                    $common = "$lib\steamapps\common"
-                    if (-not (Test-Path -LiteralPath $common -PathType Container)) { continue }
-                    foreach ($game in @(Get-ChildItem -LiteralPath $common -Directory -Force -ErrorAction SilentlyContinue)) {
-                        $dirs = @($game) + @(Get-ChildItem -LiteralPath $game.FullName -Directory -Force -ErrorAction SilentlyContinue)
-                        foreach ($d in $dirs) {
-                            foreach ($f in @(Get-ChildItem -LiteralPath $d.FullName -Filter '*.exe' -File -Force -ErrorAction SilentlyContinue)) {
-                                if ($f.Extension -eq '.exe' -and $f.Length -gt 20MB -and $f.Name -notmatch $Script:GpuExeExclude) {
-                                    $cands.Add($f.FullName)
-                                }
+        foreach ($common in @(Get-SteamGameFolders)) {
+            try {
+                foreach ($game in @(Get-ChildItem -LiteralPath $common -Directory -Force -ErrorAction SilentlyContinue)) {
+                    $subs = @(Get-ChildItem -LiteralPath $game.FullName -Directory -Force -ErrorAction SilentlyContinue)
+                    $dirs = New-Object System.Collections.Generic.List[string]
+                    $dirs.Add($game.FullName)
+                    foreach ($d in $subs) { $dirs.Add($d.FullName) }
+                    foreach ($ue in @(@($game) + $subs)) {
+                        $bin = Join-Path $ue.FullName 'Binaries\Win64'
+                        try { if ([System.IO.Directory]::Exists($bin)) { $dirs.Add($bin) } } catch {}
+                    }
+                    foreach ($d in $dirs) {
+                        foreach ($f in @(Get-ChildItem -LiteralPath $d -Filter '*.exe' -File -Force -ErrorAction SilentlyContinue)) {
+                            if ($f.Extension -eq '.exe' -and $f.Length -gt 20MB -and $f.Name -notmatch $Script:GpuExeExclude) {
+                                $cands.Add($f.FullName)
                             }
                         }
                     }
-                } catch {}
-            }
+                }
+            } catch {}
         }
     } catch {}
 
@@ -3937,15 +3918,87 @@ function Test-GpuPreference {
         Write-TestResult $ok ("Set-DxGlobalSetting '{0}' -> '{1}' (got '{2}')" -f $c[0], $c[1], $got)
     }
 
-    # Steam libraryfolders.vdf parsing
+    # Reading one pair back (used to leave a user's own GPU choice alone)
+    $getCases = @(
+        @('SwapEffectUpgradeEnable=1;GpuPreference=1;', '1'),
+        @('GpuPreference=0;', '0'),
+        @('SwapEffectUpgradeEnable=1;', $null),
+        @('', $null)
+    )
+    foreach ($c in $getCases) {
+        $got = Get-DxSetting $c[0] 'GpuPreference'
+        $ok = if ($null -eq $c[1]) { $null -eq $got } else { $got -ceq $c[1] }
+        if (-not $ok) { $fails++ }
+        Write-TestResult $ok ("Get-DxSetting '{0}' GpuPreference -> '{1}' (got '{2}')" -f $c[0], $c[1], $got)
+    }
+    $got = Set-DxGlobalSetting 'SwapEffectUpgradeEnable=1;GpuPreference=0;' 'GpuPreference' '2'
+    $ok = ($got -ceq 'SwapEffectUpgradeEnable=1;GpuPreference=2;')
+    if (-not $ok) { $fails++ }
+    Write-TestResult $ok "Set-DxGlobalSetting changes GpuPreference and keeps the other pair (got '$got')"
+
+    # Dedicated vs integrated graphics names
+    $gpuNames = @(
+        @('NVIDIA GeForce RTX 4060 Laptop GPU', $true, $false),
+        @('AMD Radeon RX 7600S', $true, $false),
+        @('Intel(R) Arc(TM) A770 Graphics', $true, $false),
+        @('Intel(R) Arc(TM) A370M Graphics', $true, $false),
+        @('Intel(R) Arc(TM) B580 Graphics', $true, $false),
+        @('Intel(R) Arc(TM) Graphics', $false, $true),
+        @('Intel(R) Arc(TM) 140V GPU (16GB)', $false, $true),
+        @('AMD Radeon 610M', $false, $true),
+        @('AMD Radeon(TM) 760M', $false, $true),
+        @('AMD Radeon 8060S', $false, $true),
+        @('Intel(R) UHD Graphics', $false, $true),
+        @('AMD Radeon(TM) Graphics', $false, $true),
+        @('Microsoft Remote Display Adapter', $false, $false),
+        @('Microsoft Hyper-V Video', $false, $false)
+    )
+    foreach ($g in $gpuNames) {
+        $isD = Test-GpuDedicated $g[0]
+        $isI = Test-GpuIntegrated $g[0]
+        $ok = ($isD -eq $g[1]) -and ($isI -eq $g[2])
+        if (-not $ok) { $fails++ }
+        Write-TestResult $ok ("GPU '{0}': dedicated={1} integrated={2} (expected {3}/{4})" -f $g[0], $isD, $isI, $g[1], $g[2])
+    }
+
+    # Steam folder from the registry values
+    $rootCases = @(
+        @('C:/Program Files (x86)/Steam', 'X:\Other', 'C:\Program Files (x86)\Steam'),
+        @('', 'D:\Steam\', 'D:\Steam'),
+        @('', '', '')
+    )
+    foreach ($c in $rootCases) {
+        $got = Select-SteamRoot $c[0] $c[1]
+        $ok = ($got -ceq $c[2])
+        if (-not $ok) { $fails++ }
+        Write-TestResult $ok ("Select-SteamRoot '{0}' / '{1}' -> '{2}' (got '{3}')" -f $c[0], $c[1], $c[2], $got)
+    }
+    try {
+        $sr = Get-SteamRoot
+        $ok = ($sr -is [string])
+        if (-not $ok) { $fails++ }
+        Write-TestResult $ok "Get-SteamRoot ran ('$sr')"
+    } catch {
+        $fails++
+        Write-TestResult $false "Get-SteamRoot threw: $($_.Exception.Message)"
+    }
+
+    # Steam libraryfolders.vdf parsing (current format)
     $vdf = "`"libraryfolders`"`n{`n`t`"0`"`n`t{`n`t`t`"path`"`t`t`"C:\\Program Files (x86)\\Steam`"`n`t`t`"apps`" { `"228980`" `"123`" }`n`t}`n`t`"1`"`n`t{`n`t`t`"path`"`t`t`"D:\\SteamLibrary`"`n`t}`n}"
-    $libs = @(Get-GpuSteamLibraries $vdf)
+    $libs = @(Get-SteamLibraryPaths $vdf)
     $ok = ($libs.Count -eq 2 -and $libs[0] -eq 'C:\Program Files (x86)\Steam' -and $libs[1] -eq 'D:\SteamLibrary')
     if (-not $ok) { $fails++ }
     Write-TestResult $ok "Steam library list parsed ($($libs.Count) found: $($libs -join ' | '))"
-    $ok = (@(Get-GpuSteamLibraries '').Count -eq 0)
+    $ok = (@(Get-SteamLibraryPaths '').Count -eq 0)
     if (-not $ok) { $fails++ }
     Write-TestResult $ok 'Steam library list: empty text gives no folders'
+
+    # Steam libraryfolders.vdf parsing (pre-2021 format)
+    $oldVdf = "`"LibraryFolders`"`n{`n`t`"TimeNextStatsReport`"`t`t`"1600000000`"`n`t`"ContentStatsID`"`t`t`"-1234567890123456789`"`n`t`"1`"`t`t`"D:\\SteamLibrary`"`n`t`"2`"`t`t`"E:\\Games\\Steam`"`n}"
+    $libs = @(Get-SteamLibraryPaths $oldVdf)
+    $ok = ($libs.Count -eq 2 -and $libs[0] -eq 'D:\SteamLibrary' -and $libs[1] -eq 'E:\Games\Steam')
+    if (-not $ok) { $fails++ }
+    Write-TestResult $ok "Steam library list parsed from the old format ($($libs.Count) found: $($libs -join ' | '))"
 
     # Game detection must never throw
     $found = @()
@@ -3970,6 +4023,7 @@ function Test-GpuPreference {
     $prefKey  = 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences'
     $exe      = "$env:windir\System32\notepad.exe"
     $before   = Get-RegState $prefKey $exe
+    $prefCreated = Get-MissingKeyRoot $prefKey
     $created  = Get-MissingKeyRoot $testKey
     try {
         Write-RegData $testKey 'MatchedExeFullPath' $exe 'String'
@@ -3983,13 +4037,28 @@ function Test-GpuPreference {
             $fails++
             Write-TestResult $false "Tweak 'Run games on the fast graphics card' not found in the tweak list"
         } else {
+            # 1) A user's own "Power saving" choice must be left alone (other pairs too)
+            $userChoice = 'SwapEffectUpgradeEnable=1;GpuPreference=1;'
+            Write-RegData $prefKey $exe $userChoice 'String'
             Start-TweakRecord $title $false
             try { & $tw.Action | Out-Null } finally { $Script:CurrentRecord = $null }
-
             $now = [string](Get-RegValue $prefKey $exe)
-            $ok = ($now -eq 'GpuPreference=2;' -or ($before.Exists -and -not ([string]$before.Value -match '^GpuPreference=[01];$')))
+            $ok = ($now -ceq $userChoice)
             if (-not $ok) { $fails++ }
-            Write-TestResult $ok "GPU preference set for the test game (now: '$now')"
+            Write-TestResult $ok "GPU preference: a 'Power saving' choice is left alone (now: '$now')"
+            # Undo anything it changed for real games on this PC, so step 2 starts clean
+            $rec = @(Get-TweakJournal | Where-Object { $_.Title -eq $title }) | Select-Object -First 1
+            if ($rec) { Undo-TweakRecord $rec | Out-Null }
+
+            # 2) No GPU choice yet: GpuPreference=2 is added and the other pair is kept
+            $start = 'SwapEffectUpgradeEnable=1;'
+            Write-RegData $prefKey $exe $start 'String'
+            Start-TweakRecord $title $false
+            try { & $tw.Action | Out-Null } finally { $Script:CurrentRecord = $null }
+            $now = [string](Get-RegValue $prefKey $exe)
+            $ok = ($now -ceq 'SwapEffectUpgradeEnable=1;GpuPreference=2;')
+            if (-not $ok) { $fails++ }
+            Write-TestResult $ok "GPU preference set for the test game, other settings kept (now: '$now')"
 
             $rec = @(Get-TweakJournal | Where-Object { $_.Title -eq $title }) | Select-Object -First 1
             if ($rec) {
@@ -3997,15 +4066,15 @@ function Test-GpuPreference {
                 $ok = ($undoFails -eq 0)
                 if (-not $ok) { $fails++ }
                 Write-TestResult $ok 'GPU preference undo ran without errors'
-            } elseif (-not $before.Exists) {
+            } else {
                 $fails++
                 Write-TestResult $false 'GPU preference change was not recorded in the undo journal'
             }
 
-            $after = Get-RegState $prefKey $exe
-            $ok = ((Format-RegState $after) -ceq (Format-RegState $before))
+            $after = [string](Get-RegValue $prefKey $exe)
+            $ok = ($after -ceq $start)
             if (-not $ok) { $fails++ }
-            Write-TestResult $ok "GPU preference back to original after undo ($(Format-RegState $after))"
+            Write-TestResult $ok "GPU preference back to '$start' after undo (now: '$after')"
         }
     } catch {
         $fails++
@@ -4018,14 +4087,23 @@ function Test-GpuPreference {
             if ($parent) { try { $parent.DeleteSubKeyTree('LerxnaSelfTest', $false) } finally { $parent.Close() } }
         } catch {}
         if ($created -and $created -ne $testKey) { try { Remove-RegTreeIfEmpty $created } catch {} }
+        # Put the real GPU setting for notepad back the way it was before the test
+        try {
+            if ($before.Exists) { Write-RegData $prefKey $exe $before.Value $before.Kind }
+            else {
+                Remove-RegData $prefKey $exe
+                if ($prefCreated) { Remove-RegTreeIfEmpty $prefCreated }
+            }
+        } catch {}
         try {
             $left = @(Get-TweakJournal | Where-Object { $_.Title -eq $title })
             if ($left.Count) { Save-TweakJournal @(Get-TweakJournal | Where-Object { $_.Title -ne $title }) }
         } catch {}
     }
-    $ok = (-not (Test-RegKey $testKey)) -and (@(Get-TweakJournal | Where-Object { $_.Title -eq $title }).Count -eq 0)
+    $ok = (-not (Test-RegKey $testKey)) -and (@(Get-TweakJournal | Where-Object { $_.Title -eq $title }).Count -eq 0) -and
+          ((Format-RegState (Get-RegState $prefKey $exe)) -ceq (Format-RegState $before))
     if (-not $ok) { $fails++ }
-    Write-TestResult $ok 'GPU self-test cleaned up (test key and journal record gone)'
+    Write-TestResult $ok 'GPU self-test cleaned up (test key, journal record and test GPU setting back to original)'
     return [int]$fails
 }
 
@@ -5623,14 +5701,23 @@ function Get-FolderSizeCapped {
     return [pscustomobject]@{ Bytes = $total; Capped = $capped; Unreadable = [int]$unreadable }
 }
 
-# Library folders listed in Steam's libraryfolders.vdf (pure function, unit-tested)
+# Library folders listed in Steam's libraryfolders.vdf (pure function, unit-tested).
+# Understands the current format ("path"  "D:\\SteamLibrary" inside numbered blocks)
+# and the pre-2021 one ("1"  "D:\\SteamLibrary" directly under "LibraryFolders").
 function Get-SteamLibraryPaths {
     param([string]$VdfText)
     $list = New-Object System.Collections.Generic.List[string]
     if (-not $VdfText) { return $list.ToArray() }
-    foreach ($m in [regex]::Matches($VdfText, '"path"\s+"([^"]+)"')) {
-        $p = $m.Groups[1].Value -replace '\\\\', '\'
-        if (-not $list.Contains($p)) { $list.Add($p) }
+    $seen = @{}
+    $opts = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+    foreach ($m in [regex]::Matches($VdfText, '"path"\s+"([^"]+)"|"\d+"\s+"([A-Za-z]:\\[^"]+)"', $opts)) {
+        $raw = if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value }
+        $p = ($raw -replace '\\\\', '\').Replace('/', '\')
+        if (-not $p) { continue }
+        $key = $p.ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        $list.Add($p)
     }
     return $list.ToArray()
 }
@@ -5638,9 +5725,8 @@ function Get-SteamLibraryPaths {
 # Every Steam "steamapps\common" folder on this PC
 function Get-SteamGameFolders {
     $libs = New-Object System.Collections.Generic.List[string]
-    $steam = [string](Get-RegValue 'HKCU:\Software\Valve\Steam' 'SteamPath')
+    $steam = Get-SteamRoot
     if ($steam) {
-        $steam = $steam -replace '/', '\'
         $libs.Add($steam)
         $vdf = Join-Path $steam 'steamapps\libraryfolders.vdf'
         if (Test-FileExists $vdf) {
@@ -7042,6 +7128,74 @@ function Test-DisplayCheck {
     if (-not $ok) { $fail++ }
 
     return [int]$fail
+}
+
+# ============================================================
+# GPU KIND + STEAM FOLDER HELPERS
+#   Which graphics adapters are dedicated / integrated (used by the system
+#   profile, HAGS and "Run games on the fast graphics card"), and where Steam is.
+# ============================================================
+
+# Remote-desktop / VM / streaming display adapters (same list as the GPU driver health check)
+function Test-GpuVirtual {
+    param([string]$Name)
+    return [bool]([string]$Name -match 'Remote Display|Hyper-V|Parsec|Virtual Display|Meta Virtual|Citrix|VMware SVGA|VirtualBox')
+}
+
+# A separate graphics card: NVIDIA, AMD Radeon RX / Pro, Intel Arc A/B series (A770, A370M, B580).
+# Not the integrated "Intel(R) Arc(TM) Graphics" of Core Ultra or "Arc(TM) 140V" of Lunar Lake.
+function Test-GpuDedicated {
+    param([string]$Name)
+    $n = ([string]$Name).Trim()
+    if (-not $n -or (Test-GpuVirtual $n)) { return $false }
+    return [bool]($n -match 'NVIDIA' -or
+                  $n -match 'Radeon(\(TM\))?\s+(RX|Pro)\b' -or
+                  $n -match '\bArc(\(TM\))?\s+(Pro\s+)?[AB]\d{2,3}')
+}
+
+# Graphics built into the CPU: any Intel that isn't a dedicated Arc card, and AMD
+# "Radeon 610M / 760M / 780M / 8060S", "Radeon Vega", "Radeon R7 Graphics", "Radeon(TM) Graphics"
+function Test-GpuIntegrated {
+    param([string]$Name)
+    $n = ([string]$Name).Trim()
+    if (-not $n -or (Test-GpuVirtual $n) -or (Test-GpuDedicated $n)) { return $false }
+    return [bool]($n -match 'Intel' -or
+                  $n -match 'Radeon(\(TM\))?\s+(\d{3,4}[MS]\b|Vega\b|R\d\s+Graphics|Graphics\b)')
+}
+
+# The value of one Name=Value pair inside a "a=1;b=2;" string, or $null if it isn't there
+# (the reading side of Set-DxGlobalSetting; pure function, unit-tested)
+function Get-DxSetting {
+    param([string]$Current, [string]$Name)
+    foreach ($part in @(([string]$Current) -split ';')) {
+        $t = $part.Trim()
+        if (-not $t) { continue }
+        $kv = $t -split '=', 2
+        if ($kv[0].Trim() -eq $Name) {
+            if ($kv.Count -ge 2) { return $kv[1].Trim() }
+            return ''
+        }
+    }
+    return $null
+}
+
+# Picks the Steam folder from the per-user value (SteamPath) or else the machine-wide one
+# (InstallPath), with "/" turned into "\" and no trailing "\" (pure function, unit-tested)
+function Select-SteamRoot {
+    param([string]$UserPath, [string]$MachinePath)
+    foreach ($p in @($UserPath, $MachinePath)) {
+        $t = ([string]$p).Trim()
+        if ($t) { return $t.Replace('/', '\').TrimEnd('\') }
+    }
+    return ''
+}
+
+# Steam's install folder, or '' if Steam isn't installed. Read-only.
+function Get-SteamRoot {
+    $user = [string](Get-RegValue 'HKCU:\Software\Valve\Steam' 'SteamPath')
+    $machine = [string](Get-RegValue 'HKLM:\SOFTWARE\WOW6432Node\Valve\Steam' 'InstallPath')
+    if (-not $machine) { $machine = [string](Get-RegValue 'HKLM:\SOFTWARE\Valve\Steam' 'InstallPath') }
+    return (Select-SteamRoot $user $machine)
 }
 
 # ============================================================
