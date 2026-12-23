@@ -5229,15 +5229,17 @@ function Test-TweakDrift {
 # APP UPDATES (winget)
 # Lists the apps winget can update and updates the ones you pick.
 # Only offered when winget (Microsoft "App Installer") is on the PC.
-# App updates can't be undone automatically, so they are journaled
-# as notes (the Undo menu shows them as "part of it is permanent").
+# App updates can't be undone, so they are not put in the undo
+# journal (they are written to the log instead).
 # ============================================================
 $Script:WingetSupportsNoInteractivity = $false
 $Script:WingetListExit = $null
 $Script:WingetLastExit = $null
 
 # Full path of winget.exe, or $null. When running elevated winget is
-# sometimes not on PATH, so the App Installer package folder is tried too.
+# sometimes not on PATH, so the App Installer package folder (found with
+# Get-AppxPackage - listing WindowsApps is usually "Access denied") and
+# the per-user app alias are tried too.
 function Get-WingetExe {
     $cmd = $null
     try { $cmd = Get-Command winget.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 } catch {}
@@ -5246,16 +5248,30 @@ function Get-WingetExe {
         if (-not $src) { $src = [string]$cmd.Path }
         if ($src) { return $src }
     }
-    $patterns = @(
-        "$env:ProgramFiles\WindowsApps\Microsoft.DesktopAppInstaller_*_x64__8wekyb3d8bbwe\winget.exe"
-        "$env:ProgramFiles\WindowsApps\Microsoft.DesktopAppInstaller_*_*__8wekyb3d8bbwe\winget.exe"
-    )
-    foreach ($pattern in $patterns) {
-        $found = $null
-        try {
-            $found = @(Get-ChildItem -Path $pattern -ErrorAction SilentlyContinue | Sort-Object FullName) | Select-Object -Last 1
-        } catch {}
-        if ($found -and $found.FullName) { return [string]$found.FullName }
+    if ($Script:Has.Appx) {
+        $pkgs = @()
+        try { $pkgs = @(Get-AppxPackage -Name 'Microsoft.DesktopAppInstaller' -ErrorAction SilentlyContinue) } catch { $pkgs = @() }
+        $pkgs = @($pkgs | Where-Object { $_ -and $_.InstallLocation })
+        if ($pkgs.Count -eq 0) {
+            # -AllUsers needs admin; without it this just fails quietly
+            try { $pkgs = @(Get-AppxPackage -Name 'Microsoft.DesktopAppInstaller' -AllUsers -ErrorAction SilentlyContinue) } catch { $pkgs = @() }
+            $pkgs = @($pkgs | Where-Object { $_ -and $_.InstallLocation })
+        }
+        # Newest first, compared as versions (as text 1.9 would sort after 1.21)
+        $sorted = @($pkgs | Sort-Object -Descending -Property @{ Expression = {
+            $v = [version]'0.0'
+            try { $v = [version]([string]$_.Version) } catch { $v = [version]'0.0' }
+            $v
+        } })
+        foreach ($pkg in $sorted) {
+            $exe = $null
+            try { $exe = Join-Path ([string]$pkg.InstallLocation) 'winget.exe' } catch { $exe = $null }
+            if ($exe -and (Test-FileExists $exe)) { return [string]$exe }
+        }
+    }
+    if ($env:LOCALAPPDATA) {
+        $alias = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe'
+        if (Test-FileExists $alias) { return [string]$alias }
     }
     return $null
 }
@@ -5358,6 +5374,8 @@ function Get-WingetUpgrades {
 # PC check-up menu: "Update my apps (winget)"
 function Invoke-AppUpdates {
     Section "Update your apps (winget)"
+    # Older versions journaled app updates as notes; drop that record from the Undo list
+    if (-not $Script:Preview) { Remove-WingetJournalRecord }
     $wgExe = Get-WingetExe
     if (-not $wgExe) {
         Info "winget isn't available on this PC (install 'App Installer' from the Microsoft Store)"
@@ -5406,34 +5424,51 @@ function Invoke-AppUpdates {
 
     Warn "Close the apps you're updating. Some installers restart the app."
     $okCount = 0
-    Start-TweakRecord 'App updates (winget)' $false
-    try {
-        foreach ($wgApp in $selected) {
-            $wgArgs = @('upgrade', '--id', $wgApp.Id, '--exact', '--silent', '--accept-package-agreements', '--accept-source-agreements')
-            if ($Script:WingetSupportsNoInteractivity) { $wgArgs += '--disable-interactivity' }
-            $desc = "Update $($wgApp.Name) ($($wgApp.Version) -> $($wgApp.Available)) with winget - app updates can't be undone automatically"
-            $Script:WingetLastExit = $null
-            if (-not $Script:Preview) { Pink "     Updating $($wgApp.Name)..." }
-            try {
-                Invoke-Step $desc {
-                    & $wgExe @wgArgs | Out-Host
-                    $Script:WingetLastExit = $LASTEXITCODE
-                }
-            } catch {
-                Write-Log "winget upgrade $($wgApp.Id) failed: $($_.Exception.Message)"
+    # App updates can't be undone, so they are not journaled: with no current
+    # record, Invoke-Step only runs the update (or prints "would run" in Preview)
+    $Script:CurrentRecord = $null
+    foreach ($wgApp in $selected) {
+        $wgArgs = @('upgrade', '--id', $wgApp.Id, '--exact', '--silent', '--accept-package-agreements', '--accept-source-agreements')
+        if ($Script:WingetSupportsNoInteractivity) { $wgArgs += '--disable-interactivity' }
+        $desc = "Update $($wgApp.Name) ($($wgApp.Version) -> $($wgApp.Available)) with winget - app updates can't be undone automatically"
+        $Script:WingetLastExit = $null
+        if (-not $Script:Preview) { Pink "     Updating $($wgApp.Name)..." }
+        try {
+            Invoke-Step $desc {
+                & $wgExe @wgArgs | Out-Host
+                $Script:WingetLastExit = $LASTEXITCODE
             }
-            if ($Script:Preview) { continue }
-            if ($Script:WingetLastExit -eq 0) {
+        } catch {
+            Write-Log "winget upgrade $($wgApp.Id) failed: $($_.Exception.Message)"
+        }
+        if ($Script:Preview) { continue }
+        $kind = 'Failed'
+        if ($null -ne $Script:WingetLastExit) {
+            try { $kind = Get-WingetResultKind $Script:WingetLastExit } catch { $kind = 'Failed' }
+        }
+        Write-Log "winget upgrade $($wgApp.Id) ($($wgApp.Version) -> $($wgApp.Available)): $kind, exit code $($Script:WingetLastExit)"
+        switch ($kind) {
+            'Updated' {
                 $okCount++
                 Done "Updated $($wgApp.Name) to $($wgApp.Available)"
-            } else {
-                Write-Log "winget upgrade $($wgApp.Id) exit code $($Script:WingetLastExit)"
+            }
+            'RestartNeeded' {
+                $okCount++
+                $Script:NeedsReboot = $true
+                Done "Updated $($wgApp.Name) - restart to finish"
+            }
+            'NotNeeded' {
+                Info "$($wgApp.Name): already up to date / no applicable update"
+            }
+            'InUse' {
+                Warn "Close $($wgApp.Name) and try again"
+                $Script:Failed.Add("App update: $($wgApp.Name) (app was open)")
+            }
+            default {
                 Warn "couldn't update $($wgApp.Name) - update it from inside the app (some apps refuse to update as administrator)"
                 $Script:Failed.Add("App update: $($wgApp.Name)")
             }
         }
-    } finally {
-        $Script:CurrentRecord = $null
     }
 
     if ($Script:Preview) { Save-PreviewReport; return }
@@ -5442,7 +5477,7 @@ function Invoke-AppUpdates {
     Done "App updates finished: $okCount of $($selected.Count) updated."
 }
 
-# Unit test for the winget table parser (never runs "winget upgrade")
+# Unit tests for the winget table parser and exit codes (never runs "winget upgrade")
 function Test-AppUpdates {
     $fails = 0
     $ell = [string][char]0x2026
@@ -5488,6 +5523,39 @@ function Test-AppUpdates {
     } catch { $threw = $true }
     $ok = (-not $threw) -and $none.Count -eq 0
     Write-TestResult $ok "App updates: output without a table gives no rows"
+    if (-not $ok) { $fails++ }
+
+    # winget exit codes -> result kind
+    $cases = @(
+        @{ Code = 0;           Want = 'Updated' }
+        @{ Code = -1978335189; Want = 'NotNeeded' }
+        @{ Code = -1978334967; Want = 'RestartNeeded' }
+        @{ Code = 3010;        Want = 'RestartNeeded' }
+        @{ Code = 1641;        Want = 'RestartNeeded' }
+        @{ Code = -1978334975; Want = 'InUse' }
+        @{ Code = -1978334973; Want = 'InUse' }
+        @{ Code = 5;           Want = 'Failed' }
+    )
+    foreach ($case in $cases) {
+        $got = 'error'
+        try { $got = Get-WingetResultKind $case.Code } catch { $got = 'error' }
+        $ok = ($got -eq $case.Want)
+        Write-TestResult $ok "App updates: winget exit code $($case.Code) means $($case.Want) (got $got)"
+        if (-not $ok) { $fails++ }
+    }
+
+    # App updates are no longer put in the undo journal
+    $src = ''
+    try { $src = [string](Get-Command Invoke-AppUpdates -CommandType Function -ErrorAction Stop).ScriptBlock } catch { $src = '' }
+    $ok = ($src.Length -gt 0 -and $src -notmatch 'Start-TweakRecord')
+    Write-TestResult $ok "App updates: Invoke-AppUpdates doesn't start an undo journal record"
+    if (-not $ok) { $fails++ }
+
+    # Only a notes-only old record is removed from the journal
+    $notesOnly = [pscustomobject]@{ Title = 'App updates (winget)'; Changes = @([pscustomobject]@{ Kind = 'Note'; Text = 'a' }, [pscustomobject]@{ Kind = 'Note'; Text = 'b' }) }
+    $mixed = [pscustomobject]@{ Title = 'App updates (winget)'; Changes = @([pscustomobject]@{ Kind = 'Note'; Text = 'a' }, [pscustomobject]@{ Kind = 'Reg'; Path = 'HKCU:\X'; Name = 'Y' }) }
+    $ok = ((Test-JournalRecordOnlyNotes $notesOnly) -eq $true -and (Test-JournalRecordOnlyNotes $mixed) -eq $false)
+    Write-TestResult $ok "App updates: only an old journal record made of notes is tidied away"
     if (-not $ok) { $fails++ }
 
     # Only check winget's version on the runner - never list or install updates in a test
@@ -6506,6 +6574,55 @@ function Test-DeviceCheck {
         Write-TestResult $false "Device check: live check threw: $($_.Exception.Message)"; $fail++
     }
     return [int]$fail
+}
+
+# ============================================================
+# WINGET RESULT HELPERS
+#  - Get-WingetResultKind       : what a "winget upgrade" exit code means
+#  - Remove-WingetJournalRecord : drops the old "App updates (winget)"
+#    record (notes only) that older versions put in the Undo list
+# ============================================================
+$Script:WingetJournalTitle = 'App updates (winget)'
+
+# Exit codes from winget's returnCodes list (shown as signed 32-bit, as in $LASTEXITCODE):
+#   0x8A15002B  UPDATE_NOT_APPLICABLE           -> no applicable update
+#   0x8A150109  INSTALL_REBOOT_REQUIRED_TO_FINISH -> restart to finish
+#   0x8A150101  INSTALL_PACKAGE_IN_USE          -> the app is running
+#   0x8A150103  INSTALL_FILE_IN_USE             -> a file is in use
+#   3010 / 1641 Windows Installer "restart required" / "restart started"
+function Get-WingetResultKind {
+    param([int]$Code)
+    if ($Code -eq 0) { return 'Updated' }
+    if (@(-1978334967, 3010, 1641) -contains $Code) { return 'RestartNeeded' }
+    if ($Code -eq -1978335189) { return 'NotNeeded' }
+    if (@(-1978334975, -1978334973) -contains $Code) { return 'InUse' }
+    return 'Failed'
+}
+
+# $true when every change in a journal record is a Note (nothing Undo could reverse)
+function Test-JournalRecordOnlyNotes {
+    param($Record)
+    if (-not $Record) { return $false }
+    foreach ($c in @($Record.Changes | Where-Object { $_ })) {
+        if ([string]$c.Kind -ne 'Note') { return $false }
+    }
+    return $true
+}
+
+function Remove-WingetJournalRecord {
+    if ($Script:Preview) { return }
+    try {
+        $journal = @(Get-TweakJournal)
+        $old = @($journal | Where-Object { $_ -and $_.Title -eq $Script:WingetJournalTitle })
+        if ($old.Count -eq 0) { return }
+        foreach ($rec in $old) {
+            if (-not (Test-JournalRecordOnlyNotes $rec)) { return }
+        }
+        Save-TweakJournal @($journal | Where-Object { $_ -and $_.Title -ne $Script:WingetJournalTitle })
+        Write-Log "JOURNAL removed the old '$($Script:WingetJournalTitle)' record (app updates are no longer journaled)"
+    } catch {
+        Write-Log "JOURNAL could not tidy the '$($Script:WingetJournalTitle)' record: $($_.Exception.Message)"
+    }
 }
 
 # ============================================================
