@@ -3363,6 +3363,10 @@ function Complete-Run {
     Info "Changed your mind? Run Lerxna Optimizer again > Undo / restore - every tweak can be undone on its own."
     $Script:SummaryShownAt = $Script:Applied.Count + $Script:StartupChanges
 
+    # Before / after: save this run's numbers and show what improved since the first scan
+    try { $perfSnap = Get-PerfSnapshot -Rescan; Save-PerfSnapshot $perfSnap; Show-PerfComparison $perfSnap }
+    catch { Write-Log "PERF comparison failed: $($_.Exception.Message)" }
+
     if ($Script:Applied.Count -gt 0 -or $Script:NeedsReboot) {
         Write-Host ""
         Pink "  Restart your PC for all changes to take effect."
@@ -3903,6 +3907,301 @@ function Test-HealthChecks {
 }
 
 # ============================================================
+# BEFORE / AFTER REPORT
+# Saves a "before" snapshot of a few speed-related numbers the first
+# time the tool runs, then shows what changed since then.
+# Snapshots live in $Script:DataDir\snapshots.json: the FIRST one
+# (the baseline) plus the last 10. Writing that file is not a system
+# change, so it is allowed in Preview mode too.
+# ============================================================
+function Get-PerfSnapshotFile {
+    param([string]$Path = '')
+    if ($Path) { return $Path }
+    return (Join-Path $Script:DataDir 'snapshots.json')
+}
+
+# Latest boot timing from the Diagnostics-Performance log (event 100).
+# Returns $null values when the log is off/empty (Server, LTSC, Fast Startup...)
+function Get-PerfBootTimes {
+    $r = @{ BootSec = $null; DesktopSec = $null }
+    try {
+        $e = Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-Diagnostics-Performance/Operational'; Id = 100 } -MaxEvents 1 -ErrorAction Stop |
+             Select-Object -First 1
+        if ($e) {
+            $xml = [xml]$e.ToXml()
+            foreach ($d in @($xml.Event.EventData.Data)) {
+                if ($d -isnot [System.Xml.XmlElement]) { continue }
+                $name = [string]$d.GetAttribute('Name')
+                $ms = [long]0
+                if (-not [long]::TryParse(([string]$d.InnerText).Trim(), [ref]$ms)) { continue }
+                if ($ms -le 0) { continue }
+                if ($name -eq 'BootTime')         { $r.BootSec    = [math]::Round($ms / 1000.0, 1) }
+                if ($name -eq 'MainPathBootTime') { $r.DesktopSec = [math]::Round($ms / 1000.0, 1) }
+            }
+        }
+    } catch {}
+    return $r
+}
+
+function Get-PerfSnapshot {
+    param([switch]$Rescan)
+    if ($Rescan) { try { $Script:LastScan = @(Get-StartupItems) } catch {} }
+
+    $boot = Get-PerfBootTimes
+
+    $build = 0
+    if ($Script:Sys -and $Script:Sys.Build) { $build = [int]$Script:Sys.Build }
+    if (-not $build) { $build = [int][Environment]::OSVersion.Version.Build }
+
+    $ram = $null
+    $os = Get-CimSafe 'Win32_OperatingSystem' | Select-Object -First 1
+    if ($os -and $os.TotalVisibleMemorySize) {
+        $ram = [math]::Round(([double]$os.TotalVisibleMemorySize - [double]$os.FreePhysicalMemory) / 1MB, 1)
+    } elseif ($Script:Sys -and $Script:Sys.RamGB) {
+        $ram = [math]::Round([double]$Script:Sys.RamGB - [double]$Script:Sys.FreeRamGB, 1)
+    }
+    if ($null -eq $ram) { $ram = [double]0 }
+
+    $disk = $null
+    $ld = Get-CimSafe 'Win32_LogicalDisk' "DeviceID='$($env:SystemDrive)'" | Select-Object -First 1
+    if ($ld -and $null -ne $ld.FreeSpace) { $disk = [math]::Round([double]$ld.FreeSpace / 1GB, 1) }
+    if ($null -eq $disk) {
+        try { $disk = [math]::Round([double]([System.IO.DriveInfo]::new($env:SystemDrive)).AvailableFreeSpace / 1GB, 1) } catch {}
+    }
+    if ($null -eq $disk -and $Script:Sys -and $null -ne $Script:Sys.DiskFreeGB) { $disk = [double]$Script:Sys.DiskFreeGB }
+    if ($null -eq $disk) { $disk = [double]0 }
+
+    $procs = 0
+    try { $procs = @(Get-Process -ErrorAction SilentlyContinue).Count } catch {}
+    $svcs = 0
+    try { $svcs = @(Get-Service -ErrorAction SilentlyContinue | Where-Object { [string]$_.Status -eq 'Running' }).Count } catch {}
+    $tweaks = 0
+    try { $tweaks = @(Get-TweakJournal).Count } catch {}
+
+    return [pscustomobject]@{
+        Date            = (Get-Date).ToString('yyyy-MM-dd HH:mm')
+        Build           = $build
+        BootSec         = $boot.BootSec
+        DesktopSec      = $boot.DesktopSec
+        StartupOn       = @($Script:LastScan | Where-Object { $_.Enabled }).Count
+        RamUsedGB       = $ram
+        Processes       = $procs
+        ServicesRunning = $svcs
+        DiskFreeGB      = $disk
+        TweaksApplied   = $tweaks
+    }
+}
+
+# All saved snapshots, oldest first (the first one is the baseline).
+# Callers should wrap the result in @().
+function Get-PerfSnapshots {
+    param([string]$Path = '')
+    $file = Get-PerfSnapshotFile $Path
+    if (-not (Test-Path -LiteralPath $file)) { return @() }
+    try {
+        $data = Get-Content -LiteralPath $file -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        $list = @($data | Where-Object { $_ })
+        return $list
+    } catch { return @() }
+}
+
+# Adds a snapshot, keeping the first one (baseline) plus the last 10
+function Save-PerfSnapshot {
+    param($Snapshot, [string]$Path = '')
+    if (-not $Snapshot) { return }
+    $file = Get-PerfSnapshotFile $Path
+    $all = @(@(Get-PerfSnapshots -Path $Path) + @($Snapshot))
+    if ($all.Count -gt 11) {
+        $all = @(@($all[0]) + @($all[($all.Count - 10)..($all.Count - 1)]))
+    }
+    try {
+        ConvertTo-Json -InputObject @($all) -Depth 4 | Set-Content -LiteralPath $file -Encoding UTF8 -ErrorAction Stop
+        Write-Log "Saved performance snapshot ($($all.Count) kept) to $file"
+    } catch {
+        Write-Log "Could not save performance snapshot: $($_.Exception.Message)"
+    }
+}
+
+function Format-PerfDate {
+    param($Value)
+    if ($Value -is [datetime]) { return $Value.ToString('yyyy-MM-dd HH:mm') }
+    return [string]$Value
+}
+
+# Pure function: compares two snapshots and returns one object per value that
+# changed meaningfully: @{ Text = '...'; Better = $true/$false }. Equal values are left out.
+function Get-PerfComparison {
+    param($Before, $After)
+    $out = New-Object System.Collections.Generic.List[object]
+    if (-not $Before -or -not $After) { return @() }
+    $metrics = @(
+        @{ Prop = 'DesktopSec';      Label = 'Time to desktop';         Fmt = '{0:0.#} s';  Min = 2;   Lower = $true }
+        @{ Prop = 'BootSec';         Label = 'Total boot time';         Fmt = '{0:0.#} s';  Min = 2;   Lower = $true }
+        @{ Prop = 'StartupOn';       Label = 'Startup items';           Fmt = '{0:0}';      Min = 1;   Lower = $true }
+        @{ Prop = 'ServicesRunning'; Label = 'Running services';        Fmt = '{0:0}';      Min = 1;   Lower = $true }
+        @{ Prop = 'Processes';       Label = 'Background processes';    Fmt = '{0:0}';      Min = 5;   Lower = $true }
+        @{ Prop = 'RamUsedGB';       Label = "RAM in use right now (depends on what's open)"; Fmt = '{0:0.0} GB'; Min = 0.3; Lower = $true }
+        @{ Prop = 'DiskFreeGB';      Label = "Free space on $($env:SystemDrive) drive"; Fmt = '{0:0} GB'; Min = 1; Lower = $false }
+    )
+    foreach ($m in $metrics) {
+        $b = $Before.($m.Prop)
+        $a = $After.($m.Prop)
+        if ($null -eq $b -or $null -eq $a) { continue }
+        $bv = 0.0; $av = 0.0
+        try { $bv = [double]$b; $av = [double]$a } catch { continue }
+        if ([math]::Abs($av - $bv) -lt $m.Min) { continue }
+        $better = if ($m.Lower) { $av -lt $bv } else { $av -gt $bv }
+        $text = "{0}: {1} -> {2}" -f $m.Label, ($m.Fmt -f $bv), ($m.Fmt -f $av)
+        $out.Add([pscustomobject]@{ Text = $text; Better = [bool]$better })
+    }
+    return $out.ToArray()
+}
+
+# Shows what changed since the first ("before") snapshot.
+# -After: a snapshot just taken (otherwise a fresh one is taken here)
+function Show-PerfComparison {
+    param($After = $null)
+    Section "Before / after report"
+    $snaps = @(Get-PerfSnapshots)
+    if ($snaps.Count -eq 0) {
+        Info "No 'before' snapshot yet. One is saved automatically the next time Lerxna Optimizer starts."
+        return
+    }
+    $before = $snaps[0]
+    if (-not $After) { $After = Get-PerfSnapshot }
+    Write-Host ""
+    Write-Host ("  Since your first scan on {0}:" -f (Format-PerfDate $before.Date)) -ForegroundColor White
+    $lines = @(Get-PerfComparison $before $After)
+    if ($lines.Count -eq 0) { Info "No big differences yet." }
+    foreach ($l in $lines) {
+        if ($l.Better) { Write-Host "   $($l.Text)" -ForegroundColor Green }
+        else           { Write-Host "   $($l.Text)" -ForegroundColor Yellow }
+    }
+    if ([string]$After.Build -ne [string]$before.Build) {
+        Info "Windows was updated since then, so some numbers aren't directly comparable."
+    }
+    $bootSame = ($null -ne $After.BootSec) -and ([string]$After.BootSec -eq [string]$before.BootSec) -and
+                ([string]$After.DesktopSec -eq [string]$before.DesktopSec)
+    if ($bootSame -and ($Script:Applied.Count -gt 0 -or $Script:StartupChanges -gt 0)) {
+        Info "Restart and run Lerxna Optimizer again to see the new boot time."
+    }
+}
+
+# Saves the baseline the first time the tool runs
+function Invoke-PerfBaselineIfMissing {
+    if (@(Get-PerfSnapshots).Count -gt 0) { return }
+    Save-PerfSnapshot (Get-PerfSnapshot)
+    if (@(Get-PerfSnapshots).Count -gt 0) {
+        Info "Saved a 'before' snapshot so you can see the difference later."
+    }
+}
+
+# Forgets the saved snapshots so the next run becomes the new "before"
+function Reset-PerfBaseline {
+    $file = Get-PerfSnapshotFile
+    if (-not (Test-Path -LiteralPath $file)) { Info "There's no saved 'before' snapshot yet."; return }
+    if (Ask "Forget the saved 'before' snapshot and start a new one?" 'CHOICE' "The next time Lerxna Optimizer starts, it saves a new 'before' snapshot.") {
+        try {
+            Remove-Item -LiteralPath $file -Force -ErrorAction Stop
+            Done "Old 'before' snapshot removed. A new one is saved next time Lerxna Optimizer starts."
+        } catch {
+            Warn "Could not remove $($file): $($_.Exception.Message)"
+        }
+    }
+}
+
+function Test-PerfSnapshot {
+    $fail = 0
+
+    # 1) A live snapshot has every field, with numbers where expected
+    $snap = $null
+    try { $snap = Get-PerfSnapshot } catch {
+        Write-TestResult $false "Get-PerfSnapshot threw: $($_.Exception.Message)"; $fail++
+    }
+    if ($snap) {
+        $names = @($snap.PSObject.Properties | ForEach-Object { $_.Name })
+        foreach ($f in @('Date', 'Build', 'BootSec', 'DesktopSec', 'StartupOn', 'RamUsedGB', 'Processes', 'ServicesRunning', 'DiskFreeGB', 'TweaksApplied')) {
+            $ok = $names -contains $f
+            Write-TestResult $ok "Snapshot has field $f"
+            if (-not $ok) { $fail++ }
+        }
+        foreach ($f in @('Build', 'StartupOn', 'RamUsedGB', 'Processes', 'ServicesRunning', 'DiskFreeGB', 'TweaksApplied')) {
+            $v = $snap.$f
+            $ok = ($null -ne $v) -and ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal])
+            Write-TestResult $ok "Snapshot $f is a number ($v)"
+            if (-not $ok) { $fail++ }
+        }
+        foreach ($f in @('BootSec', 'DesktopSec')) {
+            $v = $snap.$f
+            $ok = ($null -eq $v) -or ($v -is [double])
+            Write-TestResult $ok "Snapshot $f is a number or empty ($v)"
+            if (-not $ok) { $fail++ }
+        }
+        $ok = [string]$snap.Date -match '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$'
+        Write-TestResult $ok "Snapshot date looks like yyyy-MM-dd HH:mm ($($snap.Date))"
+        if (-not $ok) { $fail++ }
+    }
+
+    # 2) Comparison of two hand-made snapshots
+    $newSnap = {
+        param([int]$Startup, [double]$Disk)
+        [pscustomobject]@{
+            Date = '2026-01-01 10:00'; Build = 19045; BootSec = $null; DesktopSec = $null; StartupOn = $Startup
+            RamUsedGB = 4.0; Processes = 150; ServicesRunning = 120; DiskFreeGB = $Disk; TweaksApplied = 0
+        }
+    }
+    $before = & $newSnap 20 40
+    $after  = & $newSnap 8 60
+    try {
+        $lines = @(Get-PerfComparison $before $after)
+        $ok = $lines.Count -eq 2
+        Write-TestResult $ok "Comparison returns exactly 2 lines (got $($lines.Count))"
+        if (-not $ok) { $fail++ }
+        $ok = [bool]($lines | Where-Object { $_.Text -like '*20 -> 8*' -and $_.Better })
+        Write-TestResult $ok "Comparison shows startup items 20 -> 8 as better"
+        if (-not $ok) { $fail++ }
+        $ok = [bool]($lines | Where-Object { $_.Text -like '*40 GB -> 60 GB*' -and $_.Better })
+        Write-TestResult $ok "Comparison shows free space 40 GB -> 60 GB as better"
+        if (-not $ok) { $fail++ }
+        $ok = @(Get-PerfComparison $before $before).Count -eq 0
+        Write-TestResult $ok "Comparison of identical snapshots is empty"
+        if (-not $ok) { $fail++ }
+    } catch {
+        Write-TestResult $false "Get-PerfComparison threw: $($_.Exception.Message)"; $fail++
+    }
+
+    # 3) Save / load round trip in a temp file, keep first + last 10
+    $tmp = Join-Path $env:TEMP ("lerxna_snaptest_{0}.json" -f [guid]::NewGuid().ToString('N'))
+    try {
+        Save-PerfSnapshot $before -Path $tmp
+        $one = @(Get-PerfSnapshots -Path $tmp)
+        $ok = ($one.Count -eq 1) -and ([int]$one[0].StartupOn -eq 20) -and ($null -eq $one[0].BootSec)
+        Write-TestResult $ok "Snapshot file round trip with one entry (got $($one.Count))"
+        if (-not $ok) { $fail++ }
+
+        for ($i = 1; $i -le 12; $i++) {
+            Save-PerfSnapshot (& $newSnap (100 + $i) 40) -Path $tmp
+        }
+        $all = @(Get-PerfSnapshots -Path $tmp)
+        $ok = $all.Count -eq 11
+        Write-TestResult $ok "13 saved snapshots keep 11 (got $($all.Count))"
+        if (-not $ok) { $fail++ }
+        $ok = ($all.Count -gt 0) -and ([int]$all[0].StartupOn -eq 20)
+        Write-TestResult $ok "The first (baseline) snapshot is kept"
+        if (-not $ok) { $fail++ }
+        $ok = ($all.Count -eq 11) -and ([int]$all[1].StartupOn -eq 103) -and ([int]$all[10].StartupOn -eq 112)
+        Write-TestResult $ok "The last 10 snapshots are kept in order"
+        if (-not $ok) { $fail++ }
+    } catch {
+        Write-TestResult $false "Snapshot save/load threw: $($_.Exception.Message)"; $fail++
+    } finally {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+
+    return [int]$fail
+}
+
+# ============================================================
 # SELF-TEST (run by GitHub Actions on a real Windows machine)
 #   -SelfTest              : scan + preview every tweak, change nothing
 #   -SelfTest -RoundTrip   : also APPLY every tweak, UNDO it, and check
@@ -4043,6 +4342,7 @@ function Invoke-SelfTest {
     $failures += [int](Test-TweakFixes)
     $failures += [int](Test-GpuPreference -RoundTrip:$RoundTrip)
     $failures += [int](Test-HealthChecks)
+    $failures += [int](Test-PerfSnapshot)
 
     Write-Host ""
     if ($failures -eq 0) { Write-Host "SELF-TEST PASSED" -ForegroundColor Green; return 0 }
@@ -4079,6 +4379,7 @@ Invoke-Safely -Name 'PC scan' -Block {
     Write-Host "  Scanning startup apps..." -ForegroundColor Gray
     $Script:LastScan = @(Get-StartupItems)
     Show-SystemReport
+    Invoke-PerfBaselineIfMissing
 }
 if (-not $Script:Sys) {
     Stop-WithMessage "Couldn't read basic information about this PC (Windows Management Instrumentation may be broken). Try restarting, then run Lerxna Optimizer again."
@@ -4127,6 +4428,7 @@ while ($running) {
                 $Script:Sys = Get-SystemProfile
                 $Script:LastScan = @(Get-StartupItems)
                 Show-SystemReport
+                Show-PerfComparison
             }
         }
         '8' {
