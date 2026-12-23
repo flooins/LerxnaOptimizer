@@ -861,6 +861,7 @@ function Get-ChangeId {
         'PowerSchemeCreated' { return ("PowerSchemeCreated|{0}" -f $Change.Guid).ToLower() }
         'PowerValue' { return ("PowerValue|{0}|{1}" -f $Change.Scheme, $Change.Setting).ToLower() }
         'Hibernate'  { return 'Hibernate' }
+        'WakeDevice' { return ("WakeDevice|{0}" -f $Change.Name).ToLower() }
         default      { return ("Note|{0}" -f $Change.Text) }
     }
 }
@@ -907,6 +908,7 @@ function Get-ChangeDescription {
         'PowerSchemeCreated' { return "delete the '$($Change.Name)' power plan this created" }
         'PowerValue' { return "set $(Get-PowerValueLabel $Change.Setting) (plugged in) back to $(Format-PowerValue $Change.Setting $Change.OldAC)" }
         'Hibernate'  { return "turn hibernation back $(if ($Change.WasOn) { 'on' } else { 'off' })" }
+        'WakeDevice' { return "let $($Change.Name) wake the PC again" }
         default      { return [string]$Change.Text }
     }
 }
@@ -962,6 +964,7 @@ function Undo-Change {
             powercfg /h $(if ($Change.WasOn) { 'on' } else { 'off' }) | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "powercfg exited with $LASTEXITCODE" }
         }
+        'WakeDevice' { Undo-WakeDeviceChange $Change }
     }
 }
 
@@ -1025,6 +1028,7 @@ function Test-ChangeRestored {
             return ((Get-PowerValueAC $Change.Scheme (Get-PowerValueSub $Change) $Change.Setting) -eq [int64]$Change.OldAC)
         }
         'Hibernate'  { return ((Get-HibernateOn) -eq [bool]$Change.WasOn) }
+        'WakeDevice' { return [bool](Test-WakeDeviceRestored $Change) }
         default      { return $true }
     }
 }
@@ -5019,6 +5023,7 @@ function Get-DriftText {
             $now = if (Get-HibernateOn) { 'on' } else { 'off' }
             $text = 'hibernation ' + ($is -f $now)
         }
+        'WakeDevice' { return [string](Get-WakeDeviceDriftText $Change $back) }
         default { return [string](Get-ChangeDescription $Change) }
     }
     if (-not $back) { $text += $Script:DriftMineSuffix }
@@ -10707,6 +10712,820 @@ function Test-GameDriveCheck {
 }
 
 # ============================================================
+# WHY WON'T MY PC SLEEP? (read-only, except devices you pick)
+# Shows what keeps the PC awake right now (powercfg /requests), what
+# woke it up lately (Power-Troubleshooter events, powercfg /lastwake),
+# the wake timers and the devices allowed to wake the PC. powercfg
+# output is translated, so it is read by its shape, not its words.
+# The only change offered: stop ONE device from waking the PC, through
+# the change engine (change Kind 'WakeDevice', undoable, Preview-aware).
+# ============================================================
+
+# Request types in the order powercfg /requests always lists them
+$Script:PowerRequestTypes = @('DISPLAY', 'SYSTEM', 'AWAYMODE', 'EXECUTION', 'PERFBOOST', 'ACTIVELOCKSCREEN')
+
+# "NONE" in powercfg /devicequery output (it can be translated)
+$Script:WakeNoneWords = @('none', 'keine', 'keines', 'aucun', 'aucune', 'ninguno', 'nessuno', 'nenhum', 'geen', 'brak', 'inga', 'ingen', 'yok')
+
+# Runs powercfg with these arguments. Never throws.
+# Returns Ok (ran and exited with 0), Exit, Lines, Missing (no powercfg on this PC)
+function Invoke-PowerCfgText {
+    param([string[]]$Arguments)
+    $res = [pscustomobject]@{ Ok = $false; Exit = $null; Lines = @(); Missing = $false }
+    if (-not (Get-Command 'powercfg.exe' -CommandType Application -ErrorAction SilentlyContinue)) {
+        $res.Missing = $true
+        Write-Log "SLEEP powercfg is not on this PC"
+        return $res
+    }
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = @(& powercfg.exe @Arguments 2>&1)
+        $res.Exit = $LASTEXITCODE
+        $lines = New-Object System.Collections.Generic.List[string]
+        foreach ($o in $out) {
+            $t = ''
+            if ($o -is [System.Management.Automation.ErrorRecord]) { $t = [string]$o.Exception.Message } else { $t = [string]$o }
+            $lines.Add(($t -replace '[\u200E\u200F]', '').TrimEnd())
+        }
+        $res.Lines = $lines.ToArray()
+        $res.Ok = ($res.Exit -eq 0)
+    } catch {
+        $res.Lines = @([string]$_.Exception.Message)
+    }
+    Write-Log ("SLEEP powercfg {0} -> exit {1}" -f (@($Arguments) -join ' '), $res.Exit)
+    return $res
+}
+
+# A short reason why powercfg gave no answer (its first line, or the exit code)
+function Get-PowerCfgErrorText {
+    param($Result)
+    if ($null -eq $Result) { return 'no answer' }
+    if ($Result.Missing) { return 'powercfg is not on this PC' }
+    $first = @(@($Result.Lines) | Where-Object { ([string]$_).Trim() } | Select-Object -First 1)
+    if ($first.Count -gt 0) {
+        $line = ([string]$first[0]).Trim()
+        return (Get-Short $line 90)
+    }
+    if ($null -ne $Result.Exit) { return "powercfg exit code $($Result.Exit)" }
+    return 'no answer'
+}
+
+# Pure: the program / service / driver name in a powercfg entry.
+# "\Device\HarddiskVolume3\...\chrome.exe" -> chrome, "...\svchost.exe (wuauserv)" -> wuauserv,
+# "Realtek High Definition Audio (HDAUDIO\FUNC_01&...)" -> Realtek High Definition Audio
+function Get-PowerOwnerName {
+    param([string]$Kind, [string]$Text)
+    $t = ([string]$Text).Trim()
+    if (-not $t) { return '' }
+    if ($Kind -eq 'Service') {
+        if ($t -match '\.exe\s*\(([^()\\]+)\)') { return ([string]$Matches[1]).Trim() }
+        if ($t -match '\(([^()\\]+)\)\s*$') { return ([string]$Matches[1]).Trim() }
+    }
+    if ($t -match '([^\\/]+?)\.exe\b') { return ([string]$Matches[1]).Trim() }
+    if ($Kind -eq 'Driver') {
+        $d = ($t -replace '\s*\([^()]*\\[^()]*\)\s*$', '').Trim()
+        if ($d -match '\\([^\\]+)$') { $d = [string]$Matches[1] }
+        if ($d) { return $d.Trim() }
+    }
+    if ($t -match '\\([^\\]+)$') { return ([string]$Matches[1]).Trim() }
+    return $t
+}
+
+# Pure: "PROCESS" -> Process, "DRIVER" -> Driver, "SERVICE" -> Service, anything else as is
+function ConvertTo-PowerOwnerKind {
+    param([string]$Tag)
+    $t = ([string]$Tag).Trim()
+    if ($t -match '^PROCESS$') { return 'Process' }
+    if ($t -match '^DRIVER$')  { return 'Driver' }
+    if ($t -match '^SERVICE$') { return 'Service' }
+    return $t
+}
+
+# Pure: is this line a section header of "powercfg /requests" ("DISPLAY:", "ANZEIGE:"...)?
+function Test-PowerRequestHeader {
+    param([string]$Line)
+    $t = ([string]$Line).Trim()
+    return [bool]($t -match '^[^\[\]\\/:.]{1,40}:$')
+}
+
+# Pure: did powercfg /requests answer with its sections (and not an error message)?
+function Test-PowerRequestsOutput {
+    param([string[]]$Lines)
+    foreach ($l in @($Lines)) { if (Test-PowerRequestHeader ([string]$l)) { return $true } }
+    return $false
+}
+
+# Pure: reads "powercfg /requests" output. The headers are translated, so a section is
+# any "WORD:" line followed by entries until a blank line; the type comes from the English
+# name or else from the position (the order never changes). A line that isn't an entry
+# and doesn't belong to one ("None.", "Keine.") means nothing. Returns objects:
+# Kind (Process/Driver/Service), Name, Reason, Section (header as shown), Type, Path.
+# Callers should wrap the result in @().
+function Get-PowerRequestsFromText {
+    param([string[]]$Lines)
+    $result = New-Object System.Collections.Generic.List[object]
+    $section = $null
+    $prev = $null
+    $index = -1
+    $last = $null
+    foreach ($raw in @($Lines)) {
+        $t = ([string]$raw).Trim()
+        if (-not $t) { $section = $null; $last = $null; continue }
+        if ($t -match '^\[([^\]]+)\]\s*(.*)$') {
+            $kind = ConvertTo-PowerOwnerKind ([string]$Matches[1])
+            $rest = ([string]$Matches[2]).Trim()
+            if ($null -eq $section -and $null -ne $prev) { $section = $prev }
+            $secName = ''
+            $type = ''
+            if ($null -ne $section) { $secName = [string]$section.Name; $type = [string]$section.Type }
+            $last = [pscustomobject]@{ Kind = $kind; Name = (Get-PowerOwnerName $kind $rest); Reason = ''; Section = $secName; Type = $type; Path = $rest }
+            $result.Add($last)
+            continue
+        }
+        $isHeader = (Test-PowerRequestHeader $t) -and
+                    ($null -eq $section -or $null -eq $last -or [bool]$last.Reason -or ($t -cmatch '^[\p{Lu}\p{Lo}0-9 _-]+:$'))
+        if ($isHeader) {
+            $index++
+            $name = $t.TrimEnd(':').Trim()
+            $type = ''
+            $known = @($Script:PowerRequestTypes | Where-Object { $_ -eq $name.ToUpper() })
+            if ($known.Count -gt 0) { $type = [string]$known[0] }
+            elseif ($index -lt $Script:PowerRequestTypes.Count) { $type = [string]$Script:PowerRequestTypes[$index] }
+            $section = [pscustomobject]@{ Name = $name; Type = $type }
+            $prev = $section
+            $last = $null
+            continue
+        }
+        if ($null -ne $last) {
+            if ($last.Reason) { $last.Reason = [string]$last.Reason + ' ' + $t } else { $last.Reason = $t }
+        }
+        # else: "None." (in any language) or text outside a section - nothing to keep
+    }
+    return $result.ToArray()
+}
+
+# Pure: what a request type means, in plain words
+function Get-PowerRequestTypeText {
+    param([string]$Type)
+    switch ([string]$Type) {
+        'DISPLAY'          { return 'keeps the screen on' }
+        'SYSTEM'           { return 'keeps the PC from going to sleep' }
+        'AWAYMODE'         { return 'keeps the PC in away mode (looks off, keeps working)' }
+        'EXECUTION'        { return 'keeps an app running (this also stops sleep)' }
+        'PERFBOOST'        { return 'asks for full speed (does not stop sleep)' }
+        'ACTIVELOCKSCREEN' { return 'keeps the lock screen showing' }
+    }
+    return 'asks Windows to stay awake'
+}
+
+function Get-PowerKindWord {
+    param([string]$Kind)
+    switch ([string]$Kind) {
+        'Process' { return 'app' }
+        'Service' { return 'Windows service' }
+        'Driver'  { return 'driver' }
+    }
+    return ([string]$Kind).ToLower()
+}
+
+# Pure: plain-English meaning of one request, or '' if we don't know it
+function Get-PowerRequestAdvice {
+    param($Request)
+    if ($null -eq $Request) { return '' }
+    $name = [string]$Request.Name
+    $text = "$name $($Request.Path) $($Request.Reason)"
+    if ($text -match 'Legacy Kernel Caller') { return 'A driver asked to stay awake - often a TV tuner, capture card or game controller driver. A restart usually clears it.' }
+    if ($text -match '\\FileSystem\\srv|srvnet') { return 'Another PC on your network has one of your shared files or folders open.' }
+    if ($text -match 'TermService|Remote Desktop|rdpclip|mstsc|AnyDesk|TeamViewer|Parsec') { return 'Someone is connected remotely (Remote Desktop or a remote help app).' }
+    if ($text -match 'audio|sound') { return 'Sound is playing (or an app keeps the sound open). A real reason: the PC sleeps when it stops or the app is closed.' }
+    if ($text -match 'video') { return 'A video is playing. A real reason: the PC sleeps when it stops.' }
+    if ($text -match 'download|BITS|wuauserv|UsoSvc|MoUsoCoreWorker|TiWorker|TrustedInstaller|Windows ?Update|DoSvc') { return 'Something is downloading or installing (often Windows Update). A real reason: the PC sleeps when it is done.' }
+    if ($text -match 'steam|EpicGamesLauncher|Battle\.net|EADesktop|GalaxyClient') { return 'A game launcher is downloading or updating a game. A real reason: the PC sleeps when it is done.' }
+    if ($name -match '^(chrome|msedge|firefox|opera|brave|vivaldi)$') { return 'A browser tab is playing media or downloading. A real reason: close the tab to let the PC sleep.' }
+    if ($text -match 'Spotify|vlc|wmplayer|Music|foobar|iTunes|Kodi|Plex') { return 'A media player is playing. A real reason: pause it to let the PC sleep.' }
+    if ($text -match 'Discord|Teams|Zoom|Skype|Slack') { return 'A call or chat app keeps the PC awake (often an open call or its sound).' }
+    return ''
+}
+
+# Pure: a wake timer / wake source that Windows sets for updates or maintenance (normal)
+function Test-WakeTimerNormal {
+    param([string]$Text)
+    return [bool]([string]$Text -match 'UpdateOrchestrator|Orchestrator|Windows ?Update|wuauserv|UsoSvc|MoUsoCoreWorker|Maintenance|Wartung')
+}
+
+# Pure: reads "powercfg /waketimers" output. Each timer starts with a line holding
+# "[SERVICE] / [PROCESS] / [DRIVER] ..." and the lines below it are its reason.
+# "There are no active wake timers" (in any language) gives nothing.
+# Returns objects: Kind, Owner, Text, Reason, Normal. Callers should wrap the result in @().
+function Get-WakeTimersFromText {
+    param([string[]]$Lines)
+    $result = New-Object System.Collections.Generic.List[object]
+    $last = $null
+    foreach ($raw in @($Lines)) {
+        $t = ([string]$raw).Trim()
+        if (-not $t) { $last = $null; continue }
+        if ($t -match '\[([A-Za-z]+)\]\s*(.+)$') {
+            $kind = ConvertTo-PowerOwnerKind ([string]$Matches[1])
+            $rest = ([string]$Matches[2]).Trim()
+            $last = [pscustomobject]@{ Kind = $kind; Owner = (Get-PowerOwnerName $kind $rest); Text = $t; Reason = ''; Normal = $false }
+            $result.Add($last)
+            continue
+        }
+        if ($null -ne $last) {
+            if ($last.Reason) { $last.Reason = [string]$last.Reason + ' ' + $t } else { $last.Reason = $t }
+        }
+    }
+    foreach ($w in $result) { $w.Normal = Test-WakeTimerNormal ("{0} {1} {2}" -f $w.Owner, $w.Text, $w.Reason) }
+    return $result.ToArray()
+}
+
+# Pure: device names from "powercfg /devicequery ..." (one per line, "NONE" when empty).
+# Duplicates are listed once. Callers should wrap the result in @().
+function Get-WakeDevicesFromText {
+    param([string[]]$Lines)
+    $list = New-Object System.Collections.Generic.List[string]
+    $raw = @(@($Lines) | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ })
+    foreach ($t in $raw) {
+        $low = $t.ToLower().TrimEnd('.')
+        if ($Script:WakeNoneWords -contains $low) { continue }
+        # A lone upper-case word is "NONE" in another language
+        if ($raw.Count -eq 1 -and $t -cmatch '^\p{Lu}{2,12}\.?$') { continue }
+        if (-not $list.Contains($t)) { $list.Add($t) }
+    }
+    return $list.ToArray()
+}
+
+# The devices in one powercfg device list ('wake_armed' = allowed to wake the PC now,
+# 'wake_programmable' = could be allowed). Never throws. Ok = powercfg answered.
+function Get-WakeDeviceList {
+    param([string]$Query = 'wake_armed')
+    $r = Invoke-PowerCfgText @('/devicequery', $Query)
+    $names = @()
+    if ($r.Ok) { $names = @(Get-WakeDevicesFromText $r.Lines) }
+    return [pscustomobject]@{ Ok = [bool]$r.Ok; Names = $names; Lines = @($r.Lines); Missing = [bool]$r.Missing; Result = $r }
+}
+
+# Pure: what a wake device is, in plain words ('' if we can't tell)
+function Get-WakeDeviceHint {
+    param([string]$Name)
+    $n = [string]$Name
+    if ($n -match 'Keyboard|Tastatur') { return 'keyboard - a key press wakes the PC (handy, usually keep it)' }
+    if ($n -match 'Mouse|Maus|Touchpad|Trackpad|Pointing') { return 'mouse - a small bump or a shaking desk can wake the PC' }
+    if ($n -match 'Bluetooth') { return 'Bluetooth - a Bluetooth mouse, keyboard or headset can wake the PC' }
+    if ($n -match 'Ethernet|Network|Netzwerk|Wi-?Fi|WLAN|Wireless|\bLAN\b|GbE|Killer') { return 'network adapter - network traffic or Wake-on-LAN can wake the PC' }
+    if ($n -match 'USB|xHCI|Hub') { return 'USB controller or hub - any device plugged into it can wake the PC' }
+    if ($n -match 'HID') { return 'input device (keyboard, mouse, game controller or headset buttons)' }
+    return ''
+}
+
+# Pure: devices worth a [Caution] before they stop waking the PC (keyboard, network adapter)
+function Test-WakeDeviceImportant {
+    param([string]$Name)
+    return [bool]([string]$Name -match 'Keyboard|Tastatur|Ethernet|Network|Netzwerk|Wi-?Fi|WLAN|Wireless|\bLAN\b|GbE|Killer')
+}
+
+# Pure: the wake source of a Power-Troubleshooter event (ID 1). Reads the event data
+# (WakeSourceText) from its XML; if that's missing, the last line of the message after
+# its ':' (the message is translated, but "Wake Source: ..." is always the last line).
+function Get-WakeSourceFromEvent {
+    param([string]$Xml, [string]$Message)
+    $src = ''
+    $owner = ''
+    if ($Xml) {
+        try {
+            $doc = [xml]$Xml
+            foreach ($d in @($doc.GetElementsByTagName('Data'))) {
+                $n = [string]$d.GetAttribute('Name')
+                $v = ([string]$d.InnerText).Trim()
+                if ($n -eq 'WakeSourceText' -and $v) { $src = $v }
+                elseif ($n -eq 'WakeTimerOwner' -and $v) { $owner = $v }
+            }
+        } catch {}
+    }
+    if (-not $src -and $Message) {
+        $lines = @(([string]$Message -replace '[\u200E\u200F]', '') -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        if ($lines.Count -gt 1) {
+            $lastLine = [string]$lines[$lines.Count - 1]
+            $i = $lastLine.IndexOf(':')
+            if ($i -ge 0) { $src = $lastLine.Substring($i + 1).Trim() }
+        }
+    }
+    if (-not $src -and $owner) { $src = "Timer - $owner" }
+    return ([string]$src -replace '[\u200E\u200F]', '').Trim()
+}
+
+# Pure: what a wake source means, in plain words ('' if we can't tell)
+function Get-WakeSourceAdvice {
+    param([string]$Source)
+    $s = [string]$Source
+    if (-not $s.Trim() -or $s -match '^\s*(Unknown|Unbekannt|Inconnu|Desconocido|Sconosciuto)\s*$') {
+        return "Windows doesn't know what woke it - often the lid, a BIOS/UEFI timer or a USB device."
+    }
+    if ($s -match 'Power Button|Netzschalter|Ein/Aus') { return 'The power button was pressed.' }
+    if ($s -match '\bLid\b|Deckel') { return 'The laptop lid was opened.' }
+    if (Test-WakeTimerNormal $s) { return 'A Windows Update / maintenance timer - normal. Windows wakes the PC to install updates.' }
+    if ($s -match 'Timer|Zeitgeber') { return 'A wake timer set by an app or a scheduled task (see the wake timers below).' }
+    if ($s -match 'Keyboard|Tastatur') { return 'The keyboard - a key was pressed.' }
+    if ($s -match 'Mouse|Maus|Touchpad|Trackpad|Pointing') { return 'The mouse - even a small bump of the desk can wake the PC.' }
+    if ($s -match 'Bluetooth') { return 'A Bluetooth device (mouse, keyboard, headset or controller).' }
+    if ($s -match 'Ethernet|Network|Netzwerk|Wi-?Fi|WLAN|Wireless|\bLAN\b|GbE|Killer') { return 'The network adapter - network traffic or Wake-on-LAN.' }
+    if ($s -match 'USB|HID|xHCI') { return 'A USB device or hub - usually the mouse or keyboard plugged into it.' }
+    if ($s -match 'Fixed Feature|ACPI') { return 'The power button or the lid (Windows reports this as a system event).' }
+    return ''
+}
+
+# The last wake-ups (newest first) from the System log. Never throws.
+# Callers should wrap the result in @().
+function Get-RecentWakeEvents {
+    param([int]$Days = 7, [int]$Max = 5)
+    $list = New-Object System.Collections.Generic.List[object]
+    $events = @()
+    try {
+        $filter = @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Power-Troubleshooter'; Id = 1; StartTime = (Get-Date).AddDays(-$Days) }
+        $events = @(Get-WinEvent -FilterHashtable $filter -MaxEvents $Max -ErrorAction Stop)
+    } catch {
+        if ([string]$_.FullyQualifiedErrorId -notmatch 'NoMatchingEventsFound') { Write-Log "SLEEP wake events: $($_.Exception.Message)" }
+        $events = @()
+    }
+    foreach ($e in $events) {
+        if ($null -eq $e) { continue }
+        $xml = ''
+        $msg = ''
+        try { $xml = [string]$e.ToXml() } catch {}
+        try { $msg = [string]$e.Message } catch {}
+        $src = ''
+        try { $src = Get-WakeSourceFromEvent -Xml $xml -Message $msg } catch {}
+        $list.Add([pscustomobject]@{ Time = $e.TimeCreated; Source = $src })
+    }
+    return $list.ToArray()
+}
+
+# ---------------- change engine: Kind 'WakeDevice' ----------------
+# Stops one device from waking the PC (powercfg /devicedisablewake). Saved to the undo
+# journal as @{ Kind = 'WakeDevice'; Name; OldArmed = $true; NewArmed = $false }.
+# Returns 'Changed', 'Unchanged', 'Failed' or 'Preview'.
+function Disable-WakeDevice {
+    param([string]$Name)
+    if (-not $Name) { return 'Unchanged' }
+    $armed = Get-WakeDeviceList 'wake_armed'
+    $isArmed = $armed.Ok -and (@($armed.Names) -contains $Name)
+    if ($Script:Preview) {
+        if ($armed.Ok -and -not $isArmed) { Add-PreviewLine 'no change' "$Name already can't wake the PC" }
+        else { Add-PreviewLine 'would stop' "$Name from waking the PC" }
+        return 'Preview'
+    }
+    if ($armed.Ok -and -not $isArmed) { Write-Log "WAKE unchanged: $Name is not allowed to wake the PC"; return 'Unchanged' }
+    $r = Invoke-PowerCfgText @('/devicedisablewake', $Name)
+    if (-not $r.Ok) {
+        $Script:ChangeErrors++
+        Write-Log ("WAKE FAILED {0} : powercfg exited with {1} {2}" -f $Name, $r.Exit, (@($r.Lines) -join ' '))
+        return 'Failed'
+    }
+    Save-JournalChange @{ Kind = 'WakeDevice'; Name = $Name; OldArmed = $true; NewArmed = $false }
+    Write-Log "WAKE $Name can no longer wake the PC"
+    return 'Changed'
+}
+
+# Undo-Change for 'WakeDevice': lets the device wake the PC again.
+# Nothing to do when it already can, or when the device isn't on this PC anymore.
+function Undo-WakeDeviceChange {
+    param($Change)
+    $name = [string]$Change.Name
+    if (-not $name -or -not [bool]$Change.OldArmed) { return }
+    $armed = Get-WakeDeviceList 'wake_armed'
+    if ($armed.Ok -and (@($armed.Names) -contains $name)) { return }
+    $prog = Get-WakeDeviceList 'wake_programmable'
+    if ($prog.Ok -and -not (@($prog.Names) -contains $name)) {
+        Write-Log "UNDO wake device $name is not on this PC anymore (or can't wake it), nothing to restore"
+        return
+    }
+    $r = Invoke-PowerCfgText @('/deviceenablewake', $name)
+    if (-not $r.Ok) { throw ("powercfg exited with {0}: {1}" -f $r.Exit, (Get-PowerCfgErrorText $r)) }
+}
+
+# Test-ChangeRestored for 'WakeDevice': the device is allowed to wake the PC again
+# (or it is gone, so there is nothing to restore)
+function Test-WakeDeviceRestored {
+    param($Change)
+    $name = [string]$Change.Name
+    if (-not [bool]$Change.OldArmed) { return $true }
+    $armed = Get-WakeDeviceList 'wake_armed'
+    if ($armed.Ok -and (@($armed.Names) -contains $name)) { return $true }
+    $prog = Get-WakeDeviceList 'wake_programmable'
+    if ($prog.Ok -and -not (@($prog.Names) -contains $name)) { return $true }
+    return $false
+}
+
+# Get-DriftText for 'WakeDevice'
+function Get-WakeDeviceDriftText {
+    param($Change, [bool]$Back)
+    if ($Back) { return "$($Change.Name) can wake the PC again" }
+    return "$($Change.Name) still can't wake the PC"
+}
+
+# Lets the user pick ONE wake-armed device and stop it from waking the PC (undoable).
+# Never asks or changes anything in non-interactive mode.
+function Invoke-WakeDeviceFix {
+    param([string[]]$Names)
+    $list = @(@($Names) | Where-Object { $_ })
+    if ($list.Count -eq 0 -or $Script:NonInteractive) { return }
+    $valid = @('0')
+    for ($i = 1; $i -le $list.Count; $i++) { $valid += [string]$i }
+    $c = Read-Choice 'Number of a device that should stop waking the PC, or [0] keep them all:' $valid
+    if ($c -eq '0') { return }
+    $name = [string]$list[[int]$c - 1]
+    $tag = 'CHOICE'
+    $note = "The power button still wakes the PC. Undo / restore (main menu) lets it wake the PC again."
+    if (Test-WakeDeviceImportant $name) {
+        $tag = 'CAUTION'
+        $note = "Keyboards and network adapters are often allowed on purpose (wake with a key press, Wake-on-LAN, remote access).`n" + $note
+    }
+    if ($Script:Preview) { $note += "`nPreview mode: this only shows what would change." }
+    if (-not (Ask "Stop '$name' from waking the PC?" $tag $note)) { Skip "Stopping $name from waking the PC"; return }
+
+    $title = "Stop $name from waking the PC"
+    if ($Script:Preview) {
+        $Script:PreviewLog.Add('')
+        $Script:PreviewLog.Add("== $title ==")
+    }
+    Start-TweakRecord $title $false
+    try {
+        $res = Disable-WakeDevice $name
+        if ($Script:Preview) { Save-PreviewReport; return }
+        switch ($res) {
+            'Changed' {
+                $Script:Applied.Add($title)
+                $after = Get-WakeDeviceList 'wake_armed'
+                if ($after.Ok -and (@($after.Names) -contains $name)) {
+                    Warn "Windows still lists $name - there may be a second device with the same name, or its driver allows waking again."
+                } else {
+                    Done "$name can no longer wake your PC. Undo / restore lets it wake the PC again."
+                }
+            }
+            'Unchanged' { Info "$name already can't wake the PC - nothing to change." }
+            default {
+                Warn "Windows didn't accept the change for $name (see the log). Device Manager > the device > Power Management can do it by hand."
+                $Script:Failed.Add($title)
+            }
+        }
+    } catch {
+        Warn "Couldn't stop $name from waking the PC: $($_.Exception.Message)"
+        $Script:Failed.Add($title)
+    } finally {
+        $Script:CurrentRecord = $null
+    }
+}
+
+# PC check-up: "Why won't my PC sleep / why did it wake up?"
+function Invoke-SleepCheck {
+    Section "Why won't my PC sleep / why did it wake up?"
+    Info "Reads what Windows knows. Nothing is changed unless you pick a device at the end."
+
+    # ---- 1. What keeps the PC awake right now ----
+    Write-Host ""
+    Write-Host "   What keeps your PC awake right now" -ForegroundColor White
+    $req = Invoke-PowerCfgText @('/requests')
+    if ($req.Missing) {
+        Info "powercfg isn't available on this PC, so Windows can't be asked."
+    } elseif (-not $req.Ok -or -not (Test-PowerRequestsOutput $req.Lines)) {
+        Info ("Windows didn't answer this here ({0})." -f (Get-PowerCfgErrorText $req))
+    } else {
+        $items = @(Get-PowerRequestsFromText $req.Lines)
+        $blocking = @($items | Where-Object { $_.Type -ne 'PERFBOOST' })
+        if ($blocking.Count -eq 0) {
+            Done "Nothing is keeping your PC awake right now - it can sleep normally."
+        }
+        foreach ($it in $items) {
+            $who = [string]$it.Name
+            if (-not $who) { $who = [string]$it.Path }
+            Write-Host ("   - {0} ({1}) {2}" -f $who, (Get-PowerKindWord $it.Kind), (Get-PowerRequestTypeText $it.Type)) -ForegroundColor Cyan
+            if ($it.Reason) { Info "     Windows says: $(Get-Short ([string]$it.Reason) 90)" }
+            $adv = Get-PowerRequestAdvice $it
+            if ($adv) { Info "     $adv" }
+        }
+        if ($blocking.Count -gt 0) {
+            Info "Music, videos, downloads, calls and updates are real reasons - the PC sleeps again when they stop."
+        }
+    }
+
+    # ---- 2. What woke the PC up ----
+    Write-Host ""
+    Write-Host "   What woke your PC up (last 7 days)" -ForegroundColor White
+    $wakes = @(Get-RecentWakeEvents -Days 7 -Max 5)
+    if ($wakes.Count -gt 0) {
+        foreach ($w in $wakes) {
+            $when = ''
+            try { $when = ([datetime]$w.Time).ToString('yyyy-MM-dd HH:mm') } catch {}
+            $src = [string]$w.Source
+            if (-not $src) { $src = 'not recorded' }
+            Write-Host ("   - {0}  {1}" -f $when, (Get-Short $src 90)) -ForegroundColor Cyan
+            $adv = Get-WakeSourceAdvice ([string]$w.Source)
+            if ($adv) { Info "     $adv" }
+        }
+    } else {
+        $lw = Invoke-PowerCfgText @('/lastwake')
+        $shown = @()
+        if ($lw.Ok) { $shown = @(@($lw.Lines) | Where-Object { ([string]$_).Trim() } | Select-Object -First 10) }
+        if ($shown.Count -gt 0) {
+            Info "No wake-ups were logged in the last 7 days. What Windows remembers about the last one:"
+            foreach ($l in $shown) { Write-Host "     $(([string]$l).Trim())" -ForegroundColor Gray }
+        } else {
+            Info "No wake-ups were logged in the last 7 days."
+        }
+    }
+
+    # ---- 3. Wake timers ----
+    Write-Host ""
+    Write-Host "   Wake timers (programs that asked to wake the PC later)" -ForegroundColor White
+    $wt = Invoke-PowerCfgText @('/waketimers')
+    if ($wt.Missing) {
+        Info "powercfg isn't available on this PC."
+    } elseif (-not $wt.Ok) {
+        Info ("Windows didn't list its wake timers here ({0})." -f (Get-PowerCfgErrorText $wt))
+    } else {
+        $timers = @(Get-WakeTimersFromText $wt.Lines)
+        if ($timers.Count -eq 0) {
+            Done "No wake timers are set."
+        } else {
+            foreach ($tm in $timers) {
+                $owner = [string]$tm.Owner
+                if (-not $owner) { $owner = Get-PowerKindWord $tm.Kind }
+                $label = ''
+                if ($tm.Normal) { $label = '  (Windows Update / maintenance - normal)' }
+                Write-Host ("   - {0}{1}" -f $owner, $label) -ForegroundColor Cyan
+                if ($tm.Reason) { Info "     $(Get-Short ([string]$tm.Reason) 100)" }
+            }
+            if (@($timers | Where-Object { -not $_.Normal }).Count -gt 0) {
+                Info "To stop wake timers: Control Panel > Power Options > Change plan settings > Change advanced power settings > Sleep > Allow wake timers."
+            }
+        }
+    }
+
+    # ---- 4. Devices allowed to wake the PC ----
+    Write-Host ""
+    Write-Host "   Devices allowed to wake your PC" -ForegroundColor White
+    $armed = Get-WakeDeviceList 'wake_armed'
+    if ($armed.Missing) {
+        Info "powercfg isn't available on this PC."
+    } elseif (-not $armed.Ok) {
+        Info ("Windows didn't list them here ({0})." -f (Get-PowerCfgErrorText $armed.Result))
+    } else {
+        $names = @($armed.Names)
+        if ($names.Count -eq 0) {
+            Done "No device is allowed to wake your PC (the power button still does)."
+        } else {
+            for ($i = 0; $i -lt $names.Count; $i++) {
+                Write-Host ("   {0,3}. {1}" -f ($i + 1), $names[$i]) -ForegroundColor Cyan
+                $hint = Get-WakeDeviceHint $names[$i]
+                if ($hint) { Info "        $hint" }
+            }
+            Info "If your PC wakes up by itself, a mouse or network adapter on this list is the usual cause."
+            Invoke-WakeDeviceFix $names
+        }
+    }
+}
+
+# Self-test for the sleep check (read-only). Returns the number of failures.
+function Test-SleepCheck {
+    $fails = 0
+    $check = {
+        param([string]$Name, [scriptblock]$Block)
+        $ok = $false
+        try { $ok = [bool](& $Block) } catch { $Name = "$Name ($($_.Exception.Message))" }
+        Write-TestResult $ok "Sleep check: $Name"
+        if ($ok) { return 0 } else { return 1 }
+    }
+
+    # ---- powercfg /requests: English ----
+    $en = @(
+        'DISPLAY:'
+        '[PROCESS] \Device\HarddiskVolume3\Program Files\Google\Chrome\Application\chrome.exe'
+        'Video Wake Lock'
+        ''
+        'SYSTEM:'
+        '[DRIVER] Realtek High Definition Audio (HDAUDIO\FUNC_01&VEN_10EC&DEV_0887&SUBSYS_1043872F&REV_1003\4&2b5b6c0&0&0001)'
+        'An audio stream is currently in use.'
+        '[PROCESS] \Device\HarddiskVolume3\Users\Sam\AppData\Roaming\Spotify\Spotify.exe'
+        'Playing audio'
+        ''
+        'AWAYMODE:'
+        'None.'
+        ''
+        'EXECUTION:'
+        '[SERVICE] \Device\HarddiskVolume3\Windows\System32\svchost.exe (wuauserv)'
+        'Windows Update is downloading'
+        ''
+        'PERFBOOST:'
+        'None.'
+        ''
+        'ACTIVELOCKSCREEN:'
+        'None.'
+        ''
+    )
+    $r = @(Get-PowerRequestsFromText $en)
+    $fails += & $check "English /requests gives 4 entries (got $($r.Count))" { $r.Count -eq 4 }
+    $fails += & $check 'English: chrome keeps the screen on (Video Wake Lock)' {
+        $r[0].Kind -eq 'Process' -and $r[0].Name -eq 'chrome' -and $r[0].Type -eq 'DISPLAY' -and $r[0].Reason -eq 'Video Wake Lock'
+    }
+    $fails += & $check "English: audio driver name without its device id ($($r[1].Name))" {
+        $r[1].Kind -eq 'Driver' -and $r[1].Name -eq 'Realtek High Definition Audio' -and $r[1].Type -eq 'SYSTEM' -and $r[1].Reason -match 'audio stream'
+    }
+    $fails += & $check 'English: second entry in the same section (Spotify, Playing audio)' {
+        $r[2].Name -eq 'Spotify' -and $r[2].Type -eq 'SYSTEM' -and $r[2].Reason -eq 'Playing audio'
+    }
+    $fails += & $check 'English: service entry gives the service name (wuauserv, EXECUTION)' {
+        $r[3].Kind -eq 'Service' -and $r[3].Name -eq 'wuauserv' -and $r[3].Type -eq 'EXECUTION'
+    }
+    $fails += & $check 'English: plain-English advice for audio, video and Windows Update' {
+        (Get-PowerRequestAdvice $r[2]) -match 'Sound' -and (Get-PowerRequestAdvice $r[0]) -match 'video' -and (Get-PowerRequestAdvice $r[3]) -match 'Windows Update'
+    }
+
+    # ---- powercfg /requests: German-like (translated headers, "Keine.") ----
+    $de = @(
+        'ANZEIGE:'
+        'Keine.'
+        ''
+        'SYSTEM:'
+        '[DRIVER] Legacy Kernel Caller'
+        ''
+        'AWAYMODE:'
+        'Keine.'
+        ''
+        'AUSFUEHRUNG:'
+        '[PROCESS] \Device\HarddiskVolume2\Program Files (x86)\Steam\steam.exe'
+        'Download wird ausgefuehrt'
+        ''
+        'PERFBOOST:'
+        'Keine.'
+        ''
+        'ACTIVELOCKSCREEN:'
+        'Keine.'
+    )
+    $g = @(Get-PowerRequestsFromText $de)
+    $fails += & $check "German /requests gives 2 entries (got $($g.Count))" { $g.Count -eq 2 }
+    $fails += & $check 'German: driver without a reason line (Legacy Kernel Caller, SYSTEM)' {
+        $g[0].Kind -eq 'Driver' -and $g[0].Name -eq 'Legacy Kernel Caller' -and $g[0].Type -eq 'SYSTEM' -and -not $g[0].Reason -and
+        (Get-PowerRequestAdvice $g[0]) -match 'driver'
+    }
+    $fails += & $check 'German: translated header found by position (AUSFUEHRUNG = EXECUTION, steam)' {
+        $g[1].Name -eq 'steam' -and $g[1].Type -eq 'EXECUTION' -and $g[1].Section -eq 'AUSFUEHRUNG' -and $g[1].Reason -eq 'Download wird ausgefuehrt'
+    }
+    $none = @('DISPLAY:', 'None.', '', 'SYSTEM:', 'None.', '', 'AWAYMODE:', 'None.', '', 'EXECUTION:', 'None.')
+    $fails += & $check 'all "None." gives no entries but counts as an answer' {
+        @(Get-PowerRequestsFromText $none).Count -eq 0 -and (Test-PowerRequestsOutput $none)
+    }
+    $err = @('This request is not supported.')
+    $den = @('An attempt was made to perform an operation that requires administrator privileges.', 'Access is denied.')
+    $fails += & $check 'error texts (not supported / access denied) give no entries and no answer' {
+        @(Get-PowerRequestsFromText $err).Count -eq 0 -and -not (Test-PowerRequestsOutput $err) -and
+        @(Get-PowerRequestsFromText $den).Count -eq 0 -and -not (Test-PowerRequestsOutput $den) -and
+        @(Get-PowerRequestsFromText $null).Count -eq 0
+    }
+    $fails += & $check 'request type texts in plain words' {
+        (Get-PowerRequestTypeText 'DISPLAY') -match 'screen' -and (Get-PowerRequestTypeText 'PERFBOOST') -match 'does not stop sleep' -and
+        (Get-PowerRequestTypeText 'XYZ') -match 'awake'
+    }
+
+    # ---- wake timers ----
+    $wtText = @(
+        'Timer set by [SERVICE] \Device\HarddiskVolume3\Windows\System32\svchost.exe (SystemEventsBroker) expires at 3:45:12 AM on 12/24/2026.'
+        "  Reason: Windows will execute 'NT TASK\Microsoft\Windows\UpdateOrchestrator\Universal Orchestrator Start' scheduled task that requested waking the computer."
+        ''
+        'Timer set by [PROCESS] \Device\HarddiskVolume3\Program Files\Backup Tool\backupagent.exe expires at 2:00:00 AM on 12/25/2026.'
+        '  Reason: Nightly backup'
+    )
+    $tm = @(Get-WakeTimersFromText $wtText)
+    $fails += & $check "wake timers: 2 found, Update Orchestrator = normal, backup app = not (got $($tm.Count))" {
+        $tm.Count -eq 2 -and $tm[0].Owner -eq 'SystemEventsBroker' -and $tm[0].Normal -and
+        $tm[1].Owner -eq 'backupagent' -and -not $tm[1].Normal -and $tm[1].Reason -match 'Nightly backup'
+    }
+    $fails += & $check 'wake timers: "no active wake timers" text gives none' {
+        @(Get-WakeTimersFromText @('There are no active wake timers in the system.')).Count -eq 0 -and
+        @(Get-WakeTimersFromText @('Es sind keine aktiven Zeitgeber fuer die Reaktivierung im System vorhanden.')).Count -eq 0
+    }
+
+    # ---- wake-armed device lists ----
+    $dev = @(Get-WakeDevicesFromText @('HID Keyboard Device', 'HID-compliant mouse', 'HID-compliant mouse', 'Intel(R) Ethernet Connection (7) I219-V', '', '  '))
+    $fails += & $check "device list: 3 unique names (got $($dev.Count))" {
+        $dev.Count -eq 3 -and $dev[0] -eq 'HID Keyboard Device' -and $dev[2] -eq 'Intel(R) Ethernet Connection (7) I219-V'
+    }
+    $fails += & $check 'device list: NONE / KEINE / empty give no devices' {
+        @(Get-WakeDevicesFromText @('NONE')).Count -eq 0 -and @(Get-WakeDevicesFromText @('KEINE')).Count -eq 0 -and
+        @(Get-WakeDevicesFromText @('', '')).Count -eq 0 -and @(Get-WakeDevicesFromText $null).Count -eq 0
+    }
+    $fails += & $check 'device hints: keyboard, mouse, network; keyboard + network get a caution' {
+        (Get-WakeDeviceHint 'HID Keyboard Device') -match 'keyboard' -and (Get-WakeDeviceHint 'HID-compliant mouse') -match 'mouse' -and
+        (Get-WakeDeviceHint 'Realtek PCIe GbE Family Controller') -match 'network' -and
+        (Test-WakeDeviceImportant 'HID Keyboard Device') -and (Test-WakeDeviceImportant 'Intel(R) Wi-Fi 6 AX201 160MHz') -and
+        -not (Test-WakeDeviceImportant 'HID-compliant mouse')
+    }
+
+    # ---- wake source from the event ----
+    $xml = '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><EventID>1</EventID></System><EventData><Data Name="SleepTime">2026-12-22T22:10:11.1234567Z</Data><Data Name="WakeSourceType">5</Data><Data Name="WakeSourceText">HID-compliant mouse</Data></EventData></Event>'
+    $msgEn = "The system has returned from a low power state.`r`n`r`nSleep Time: 2026-12-22T22:10:11Z`r`nWake Time: 2026-12-23T06:00:00Z`r`n`r`nWake Source: Device -USB Root Hub (USB 3.0)"
+    $msgDe = "Das System wurde aus einem Energiesparmodus reaktiviert.`r`n`r`nReaktivierungsquelle: Netzschalter"
+    $fails += & $check 'wake source read from the event data (HID-compliant mouse)' {
+        (Get-WakeSourceFromEvent -Xml $xml -Message $msgEn) -eq 'HID-compliant mouse'
+    }
+    $fails += & $check 'wake source falls back to the last message line (English + German)' {
+        (Get-WakeSourceFromEvent -Xml '' -Message $msgEn) -eq 'Device -USB Root Hub (USB 3.0)' -and
+        (Get-WakeSourceFromEvent -Xml '<not xml' -Message $msgDe) -eq 'Netzschalter' -and
+        (Get-WakeSourceFromEvent -Xml '' -Message '') -eq ''
+    }
+    $fails += & $check 'wake source advice: mouse, USB, power button, update timer, unknown' {
+        (Get-WakeSourceAdvice 'HID-compliant mouse') -match 'mouse' -and (Get-WakeSourceAdvice 'Device -USB Root Hub (USB 3.0)') -match 'USB' -and
+        (Get-WakeSourceAdvice 'Netzschalter') -match 'power button' -and
+        (Get-WakeSourceAdvice "Timer - Windows will execute 'NT TASK\Microsoft\Windows\UpdateOrchestrator\Reboot' scheduled task") -match 'normal' -and
+        (Get-WakeSourceAdvice 'Unknown') -match "doesn't know" -and (Get-WakeSourceAdvice '') -match "doesn't know"
+    }
+    $fails += & $check 'owner names: process, service, driver path' {
+        (Get-PowerOwnerName 'Process' '\Device\HarddiskVolume3\Users\x\AppData\Local\Discord\app-1.0\Discord.exe') -eq 'Discord' -and
+        (Get-PowerOwnerName 'Service' '\Device\HarddiskVolume3\Windows\System32\svchost.exe (AudioSrv)') -eq 'AudioSrv' -and
+        (Get-PowerOwnerName 'Driver' '\FileSystem\srvnet') -eq 'srvnet' -and (Get-PowerOwnerName 'Process' '') -eq ''
+    }
+
+    # ---- change engine: a made-up WakeDevice record (a device that doesn't exist) ----
+    $fakeName = 'Lerxna Sleep Test Device ' + [guid]::NewGuid().ToString('N')
+    $fake = [pscustomobject]@{ Kind = 'WakeDevice'; Name = $fakeName; OldArmed = $true; NewArmed = $false; Id = ("WakeDevice|{0}" -f $fakeName).ToLower() }
+    $fails += & $check 'WakeDevice: change id and undo description' {
+        (Get-ChangeId $fake) -eq $fake.Id -and (Get-ChangeDescription $fake) -eq "let $fakeName wake the PC again"
+    }
+    $fails += & $check 'WakeDevice: drift texts' {
+        (Get-WakeDeviceDriftText $fake $true) -match 'can wake the PC again' -and (Get-WakeDeviceDriftText $fake $false) -match "still can't" -and
+        ([string](Get-DriftText $fake)) -match [regex]::Escape($fakeName)
+    }
+    $fails += & $check 'WakeDevice: Test-ChangeRestored on a missing device does not throw' {
+        $v = Test-ChangeRestored $fake
+        $v -is [bool]
+    }
+    # Undo-Change only when Windows can list the wake-capable devices: then the made-up device is
+    # not on that list and Undo-Change returns without running powercfg /deviceenablewake.
+    $prog = Get-WakeDeviceList 'wake_programmable'
+    if ($prog.Ok) {
+        $fails += & $check 'WakeDevice: Undo-Change on a missing device does nothing and does not throw' {
+            Undo-Change $fake
+            $true
+        }
+    } else {
+        Write-TestResult $true "Sleep check: Undo-Change on a made-up device skipped (Windows didn't list wake devices: $(Get-PowerCfgErrorText $prog.Result))"
+    }
+    # Preview: nothing is run or saved
+    $oldPreview = $Script:Preview
+    $oldRecord = $Script:CurrentRecord
+    $logCount = $Script:PreviewLog.Count
+    $journalBefore = @(Get-TweakJournal).Count
+    try {
+        $Script:Preview = $true
+        $Script:CurrentRecord = $null
+        $res = $null
+        $res = Disable-WakeDevice $fakeName
+        $line = ''
+        if ($Script:PreviewLog.Count -gt $logCount) { $line = [string]$Script:PreviewLog[$Script:PreviewLog.Count - 1] }
+        $okPrev = ($res -eq 'Preview') -and ($line -match [regex]::Escape($fakeName)) -and ($line -match 'would stop|no change')
+        $undoFails = Undo-TweakRecord ([pscustomobject]@{ Title = 'Sleep check test'; Explorer = $false; Changes = @($fake) })
+        $line2 = ''
+        if ($Script:PreviewLog.Count -gt $logCount) { $line2 = [string]$Script:PreviewLog[$Script:PreviewLog.Count - 1] }
+        $okPrev = $okPrev -and ($undoFails -eq 0) -and ($line2 -match 'would.*let .* wake the PC again')
+        $okPrev = $okPrev -and (@(Get-TweakJournal).Count -eq $journalBefore)
+        Write-TestResult $okPrev "Sleep check: Preview of 'stop waking' and its undo change nothing ($line)"
+        if (-not $okPrev) { $fails++ }
+    } catch {
+        Write-TestResult $false "Sleep check: Preview of 'stop waking' threw: $($_.Exception.Message)"
+        $fails++
+    } finally {
+        $Script:Preview = $oldPreview
+        $Script:CurrentRecord = $oldRecord
+        while ($Script:PreviewLog.Count -gt $logCount) { $Script:PreviewLog.RemoveAt($Script:PreviewLog.Count - 1) }
+    }
+
+    # ---- live, read-only ----
+    $fails += & $check 'live: powercfg /requests is read without throwing' {
+        $q = Invoke-PowerCfgText @('/requests')
+        $null = @(Get-PowerRequestsFromText $q.Lines)
+        Write-Host ("         (powercfg /requests: exit {0}, {1} entr(ies))" -f $q.Exit, @(Get-PowerRequestsFromText $q.Lines).Count) -ForegroundColor DarkGray
+        $true
+    }
+    $fails += & $check 'live: last wake-ups and wake-armed devices are read without throwing' {
+        $null = @(Get-RecentWakeEvents -Days 7 -Max 5)
+        $a = Get-WakeDeviceList 'wake_armed'
+        Write-Host ("         (wake-armed devices: {0}, powercfg ok: {1})" -f @($a.Names).Count, $a.Ok) -ForegroundColor DarkGray
+        $true
+    }
+    $oldNI = $Script:NonInteractive
+    try {
+        $Script:NonInteractive = $true
+        Invoke-SleepCheck | Out-Null
+        Write-TestResult $true 'Sleep check: runs without errors in non-interactive mode (asks and changes nothing)'
+    } catch {
+        Write-TestResult $false "Sleep check threw: $($_.Exception.Message)"
+        $fails++
+    } finally {
+        $Script:NonInteractive = $oldNI
+    }
+    return [int]$fails
+}
+
+# ============================================================
 # SELF-TEST (run by GitHub Actions on a real Windows machine)
 #   -SelfTest              : scan + preview every tweak, change nothing
 #   -SelfTest -RoundTrip   : also APPLY every tweak, UNDO it, and check
@@ -10911,6 +11730,7 @@ function Invoke-SelfTest {
     $failures += [int](Test-ThrottleCheck)
     $failures += [int](Test-PowerSavingTweak)
     $failures += [int](Test-GameDriveCheck)
+    $failures += [int](Test-SleepCheck)
 
     Write-Host ""
     if ($failures -eq 0) { Write-Host "SELF-TEST PASSED" -ForegroundColor Green; return 0 }
