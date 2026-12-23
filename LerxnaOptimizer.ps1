@@ -2101,7 +2101,7 @@ function Initialize-Tweaks {
 
         @{ Cat = 'Gaming'; Title = 'Turn off Game Bar recording'; Rec = $true
            Q = 'Turn off Xbox Game Bar recording completely?'
-           Note = "Turns off background recording AND manual clips (Win+Alt+R) and Game Bar screenshots, which cost FPS.`nUse OBS / NVIDIA / AMD recording instead if you want clips."
+           Note = "Turns off background recording (that is what costs FPS) - this also turns off manual clips (Win+Alt+R) and Game Bar screenshots.`nUse OBS / NVIDIA / AMD recording instead if you want clips."
            Action = {
                Set-Reg 'HKCU:\System\GameConfigStore' 'GameDVR_Enabled' 0
                Set-Reg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR' 'AppCaptureEnabled' 0
@@ -3342,6 +3342,11 @@ function Invoke-UndoMenu {
             if ((Get-RegValue $layersCU $exe) -or (Get-RegValue $layersLM $exe)) { $termAdmin = $true }
         }
         if ($journal | Where-Object { $_.Title -eq 'Terminals always as admin' }) { $termAdmin = $false }
+        # v2.0 location tweak also set DisableSensors=1 (turns off auto-rotate, auto-brightness...) with no journal.
+        # v2.1+ records hold it, so only offer the manual fix when no record covers it.
+        $sensorKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors'
+        $sensorRecs = @($journal | Where-Object { @($_.Changes | Where-Object { $_ -and $_.Kind -eq 'Reg' -and [string]$_.Name -eq 'DisableSensors' }).Count })
+        $sensorsOff = ((Get-RegValue $sensorKey 'DisableSensors') -eq 1) -and ($sensorRecs.Count -eq 0)
 
         if ($journal.Count) {
             Write-Host "   Tweaks applied by Lerxna Optimizer:" -ForegroundColor White
@@ -3386,6 +3391,10 @@ function Invoke-UndoMenu {
             Write-Host "   [A] Stop PowerShell / CMD / Terminal always running as admin"
             $valid += 'A'
         }
+        if ($sensorsOff) {
+            Write-Host "   [L] Turn sensors back on (auto-rotate, auto-brightness) - an older Lerxna version turned them off"
+            $valid += 'L'
+        }
         Write-Host "   [R] Open System Restore (roll everything back to a restore point)"
         Write-Host "   [0] Back"
         $c = Read-Choice "Choose:" $valid
@@ -3428,6 +3437,10 @@ function Invoke-UndoMenu {
                     Remove-Reg $layersLM $exe
                 }
                 if (-not $Script:Preview) { Done "Terminals will open normally again." }
+            }
+            'L' {
+                Remove-Reg $sensorKey 'DisableSensors'
+                if (-not $Script:Preview) { Done "Sensors (auto-rotate, auto-brightness) turned back on - restart to apply." }
             }
             'R' {
                 if ($Script:Preview) { Add-PreviewLine 'would open' 'System Restore' }
@@ -3686,7 +3699,15 @@ function Test-TweakFixes {
         $fail += & $check ([string]$dvr.Q -match 'completely') "Tweak fixes: Game Bar question says 'completely'"
         $fail += & $check ([string]$dvr.Note -match 'Win\+Alt\+R') "Tweak fixes: Game Bar note mentions manual clips (Win+Alt+R)"
         $fail += & $check ((& $actText $dvr) -match 'GameDVR_Enabled') "Tweak fixes: Game Bar tweak action unchanged"
+        $fail += & $check ([string]$dvr.Note -match 'background recording') "Tweak fixes: Game Bar note says background recording is what costs FPS"
+        $fail += & $check ([string]$dvr.Note -notmatch 'screenshots, which cost FPS') "Tweak fixes: Game Bar note no longer says clips/screenshots cost FPS"
     }
+
+    # 4b) Undo menu offers to turn the sensor platform back on (old v2.0 DisableSensors)
+    $um = Get-Command Invoke-UndoMenu -ErrorAction SilentlyContinue
+    $umText = if ($um) { [string]$um.ScriptBlock.ToString() } else { '' }
+    $fail += & $check ($umText -match 'DisableSensors') "Tweak fixes: Undo menu checks the old DisableSensors setting"
+    $fail += & $check ($umText -match 'Remove-Reg \$sensorKey ''DisableSensors''') "Tweak fixes: Undo menu removes DisableSensors through Remove-Reg"
 
     # 5) No forced restarts also sets active hours, never AUOptions
     $nfr = @($all | Where-Object { $_.Title -eq 'No forced restarts' }) | Select-Object -First 1
