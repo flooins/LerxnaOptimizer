@@ -1608,6 +1608,10 @@ function Get-HealthChecks {
         }
     } catch { Write-Log "HEALTH page file check failed: $($_.Exception.Message)" }
 
+    # ---- Visual C++ / DirectX runtimes (fix: PC check-up > Fix games that won't start) ----
+    try { foreach ($r in @(Get-RuntimeHealthChecks)) { if ($r) { $results.Add($r) } } }
+    catch { Write-Log "HEALTH runtime check failed: $($_.Exception.Message)" }
+
     # ---- TRIM on SSDs (report only) ----
     try {
         if ($Script:Sys -and $Script:Sys.IsSSD) {
@@ -7748,6 +7752,486 @@ function Test-SupportStatus {
 }
 
 # ============================================================
+# FIX GAMES THAT WON'T START (Visual C++ / DirectX runtimes)
+# "MSVCP140.dll was not found", "VCRUNTIME140_1.dll is missing" and
+# "d3dx9_43.dll is missing" are the most common reasons a game or
+# launcher won't start. Apps built with Visual Studio 2022 17.10 and
+# newer can also crash (in std::mutex) when the installed Visual C++
+# runtime is older than 14.40.
+# The checks only read the registry, files and event logs. The fix
+# installs the runtime with winget, one question per runtime. Installs
+# are not tweaks, so they are not put in the undo journal (Preview
+# still shows them). Nothing is ever uninstalled.
+# ============================================================
+$Script:VcMinVersion    = New-Object System.Version(14, 40, 0, 0)
+$Script:RuntimeLastExit = $null
+$Script:RuntimeWhere    = "PC check-up > Fix games that won't start"
+# Faulting modules (Application Error 1000) that mean "crashed inside the VC++ runtime"
+$Script:VcCrashModulePattern = '^(msvcp140|vcruntime140|vcruntime140_1|msvcp140_1|msvcp140_2|concrt140)\.dll$'
+# DLL names in "... was not found / is missing" popups (DLL names are never translated)
+$Script:RuntimePopupPattern  = '(?i)\b((?:msvcp|msvcr|vcruntime)\d+[a-z0-9_]*\.dll|mfcm?140u?\.dll|concrt140\.dll|d3dx9_\d+\.dll|d3dx1[01]_\d+\.dll|xinput1_3\.dll|d3dcompiler_43\.dll|xaudio2_7\.dll)\b'
+
+# 'v14.40.33810.00' / '14.36.32532' -> [version] with all 4 parts (or $null)
+function ConvertFrom-VcVersion {
+    param([string]$Text)
+    try {
+        $t = ([string]$Text).Trim()
+        if ($t -match '^[vV]') { $t = $t.Substring(1) }
+        if (-not ($t -match '^(\d{1,9})\.(\d{1,9})(?:\.(\d{1,9}))?(?:\.(\d{1,9}))?')) { return $null }
+        $maj = [int]$Matches[1]; $min = [int]$Matches[2]; $bld = 0; $rev = 0
+        if ($Matches[3]) { $bld = [int]$Matches[3] }
+        if ($Matches[4]) { $rev = [int]$Matches[4] }
+        return (New-Object System.Version($maj, $min, $bld, $rev))
+    } catch { return $null }
+}
+
+# '14.40.33810' (or '14.40' with -Short). $null -> 'unknown'
+function Format-VcVersion {
+    param($Version, [switch]$Short)
+    if ($null -eq $Version) { return 'unknown' }
+    $v = ConvertFrom-VcVersion ([string]$Version)
+    if ($null -eq $v) { return [string]$Version }
+    if ($Short) { return ('{0}.{1}' -f $v.Major, $v.Minor) }
+    return ('{0}.{1}.{2}' -f $v.Major, $v.Minor, $v.Build)
+}
+
+# True when a VC++ 2015-2022 runtime version is older than 14.40
+# (always compared with 4 parts: [version]'14.40' would sort below 14.40.0.0)
+function Test-VcRuntimeOutdated {
+    param($Version)
+    if ($null -eq $Version) { return $false }
+    $v = ConvertFrom-VcVersion ([string]$Version)
+    if ($null -eq $v) { return $false }
+    return [bool]($v -lt $Script:VcMinVersion)
+}
+
+# Which runtime a DLL belongs to: 'VC' (Visual C++ 2015-2022), 'VCOld'
+# (Visual C++ 2013 or older - not fixed by the 2015-2022 runtime),
+# 'DirectX' (old DirectX 9/10/11 files from the DirectX End-User Runtime) or $null
+function Get-RuntimeForModule {
+    param([string]$Name)
+    $n = ([string]$Name).Trim()
+    if (-not $n) { return $null }
+    try { $n = [System.IO.Path]::GetFileName($n) } catch {}
+    $n = $n.ToLower()
+    if ($n -match '^(msvcp140(_1|_2|_atomic_wait|_codecvt_ids)?|vcruntime140(_1)?|concrt140|vccorlib140|vcomp140|vcamp140|mfc140u?|mfcm140u?)\.dll$') { return 'VC' }
+    if ($n -match '^(msvcp|msvcr)(71|80|90|100|110|120)\.dll$') { return 'VCOld' }
+    if ($n -match '^(d3dx9_\d+|d3dx10(_\d+)?|d3dx11_\d+|d3dcompiler_(3\d|4[0-3])|xinput1_[123]|xaudio2_[0-7]|x3daudio1_\d+|xactengine\d_\d+)\.dll$') { return 'DirectX' }
+    return $null
+}
+
+# Runtimes to check on this PC: x64 + x86 (+ arm64 on ARM64 Windows), x86 only on 32-bit Windows
+function Get-RuntimeArchList {
+    if (-not [Environment]::Is64BitOperatingSystem) { return @('x86') }
+    $arch = [string]$env:PROCESSOR_ARCHITEW6432
+    if (-not $arch) { $arch = [string]$env:PROCESSOR_ARCHITECTURE }
+    $machineArch = [string](Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' 'PROCESSOR_ARCHITECTURE')
+    if ($arch -match 'ARM64' -or $machineArch -match 'ARM64') { return @('x64', 'x86', 'arm64') }
+    return @('x64', 'x86')
+}
+
+# What is installed. Runtimes = one entry per architecture; DirectX9 = the
+# old d3dx9_43.dll is present (only reported when a crash points to it).
+function Get-RuntimeStatus {
+    $list  = New-Object System.Collections.Generic.List[object]
+    $archs = @(Get-RuntimeArchList)
+    $is64  = [Environment]::Is64BitOperatingSystem
+    $isArm = $archs -contains 'arm64'
+    $winDir = [string]$env:windir
+    if (-not $winDir) { $winDir = [string]$env:SystemRoot }
+    $sys32 = Join-Path $winDir 'System32'
+    if ($is64 -and -not [Environment]::Is64BitProcess) { $sys32 = Join-Path $winDir 'Sysnative' }   # 32-bit PowerShell sees SysWOW64 as System32
+    $wow = Join-Path $winDir 'SysWOW64'
+    $roots = @(
+        'HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes'
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\VisualStudio\14.0\VC\Runtimes'
+    )
+    foreach ($a in $archs) {
+        $installed = $false; $ver = $null; $source = ''
+        foreach ($root in $roots) {
+            $key = "$root\$a"
+            $inst = Get-RegValue $key 'Installed'
+            if ($null -eq $inst) { continue }
+            $instNum = 0
+            try { $instNum = [int]$inst } catch {}
+            if ($instNum -ne 1) { continue }
+            $installed = $true; $source = 'registry'
+            $v = ConvertFrom-VcVersion ([string](Get-RegValue $key 'Version'))
+            if ($v -and (-not $ver -or $v -gt $ver)) { $ver = $v }
+        }
+        # Fallback (and cross-check): the DLL that apps actually load. Not on
+        # ARM64 Windows, where System32 doesn't hold a plain x64 copy.
+        $dll = $null
+        if ($a -eq 'x86') {
+            if ($is64) { $dll = Join-Path $wow 'msvcp140.dll' } else { $dll = Join-Path $sys32 'msvcp140.dll' }
+        } elseif ($a -eq 'x64' -and -not $isArm) {
+            $dll = Join-Path $sys32 'msvcp140.dll'
+        }
+        if ($dll -and (Test-FileExists $dll)) {
+            $fv = $null
+            try {
+                $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($dll)
+                $fv = New-Object System.Version([int]$vi.FileMajorPart, [int]$vi.FileMinorPart, [int]$vi.FileBuildPart, [int]$vi.FilePrivatePart)
+            } catch { $fv = $null }
+            if ($fv -and $fv.Major -ge 14) {
+                if (-not $installed) { $installed = $true; $source = 'file' }
+                if (-not $ver -or $fv -gt $ver) { $ver = $fv }
+            }
+        }
+        $list.Add([pscustomobject]@{
+            Arch      = $a
+            Installed = [bool]$installed
+            Version   = $ver
+            Outdated  = [bool]($installed -and (Test-VcRuntimeOutdated $ver))
+            Source    = $source
+            WingetId  = "Microsoft.VCRedist.2015+.$a"
+            Url       = "https://aka.ms/vs/17/release/vc_redist.$a.exe"
+        })
+    }
+    $dx9 = (Test-FileExists (Join-Path $sys32 'd3dx9_43.dll'))
+    if ($is64) { $dx9 = $dx9 -or (Test-FileExists (Join-Path $wow 'd3dx9_43.dll')) }
+    return [pscustomobject]@{ Runtimes = $list.ToArray(); DirectX9 = [bool]$dx9 }
+}
+
+# Crash evidence from the last $Days days:
+#  VcCrashes   - apps whose crash (Application Error 1000) was inside a VC++ runtime DLL
+#  MissingDlls - "MSVCP140.dll was not found"-style popups (System log, Application Popup 26).
+#                Medium confidence: the popup text is matched for DLL names only.
+function Get-RuntimeCrashEvidence {
+    param([int]$Days = 30)
+    $since   = (Get-Date).AddDays(-$Days)
+    $vcApps  = @{}
+    $missing = @{}
+    try {
+        foreach ($e in @(Get-CrashEvents @{ LogName = 'Application'; ProviderName = 'Application Error'; Id = 1000; StartTime = $since })) {
+            $app = ''; $mod = ''
+            try { $app = ([string]$e.Properties[0].Value).Trim() } catch {}
+            try { $mod = ([string]$e.Properties[3].Value).Trim() } catch {}
+            if (-not $mod) { continue }
+            $leaf = $mod
+            try { $leaf = [System.IO.Path]::GetFileName($mod) } catch {}
+            if ($leaf -notmatch $Script:VcCrashModulePattern) { continue }
+            if (-not $app) { $app = '(unknown app)' }
+            $key = $app.ToLower()
+            if (-not $vcApps.ContainsKey($key)) { $vcApps[$key] = [pscustomobject]@{ App = $app; Times = 0; Module = $leaf } }
+            $vcApps[$key].Times = $vcApps[$key].Times + 1
+        }
+    } catch { Write-Log "RUNTIME crash events failed: $($_.Exception.Message)" }
+    try {
+        foreach ($e in @(Get-CrashEvents @{ LogName = 'System'; ProviderName = 'Application Popup'; Id = 26; StartTime = $since })) {
+            $text = ''
+            try { $text = (@($e.Properties | ForEach-Object { [string]$_.Value }) -join ' ') } catch {}
+            if (-not $text) { try { $text = [string]$e.Message } catch {} }
+            if (-not $text) { continue }
+            if (-not ($text -match $Script:RuntimePopupPattern)) { continue }
+            $dll = [string]$Matches[1]
+            $kind = Get-RuntimeForModule $dll
+            if (-not $kind) { continue }
+            $app = ''
+            if ($text -match '([^\\/:*?"<>|\s]+\.exe)\b') { $app = [string]$Matches[1] }
+            $key = $dll.ToLower()
+            if (-not $missing.ContainsKey($key)) {
+                $missing[$key] = [pscustomobject]@{ Dll = $dll; Kind = $kind; Times = 0; Apps = (New-Object System.Collections.Generic.List[string]) }
+            }
+            $missing[$key].Times = $missing[$key].Times + 1
+            if ($app -and -not $missing[$key].Apps.Contains($app)) { $missing[$key].Apps.Add($app) }
+        }
+    } catch { Write-Log "RUNTIME popup events failed: $($_.Exception.Message)" }
+    $byTimes = @{ Expression = { $_.Times }; Descending = $true }
+    return [pscustomobject]@{
+        Days        = [int]$Days
+        VcCrashes   = @($vcApps.Values | Sort-Object -Property $byTimes, App)
+        MissingDlls = @($missing.Values | Sort-Object -Property $byTimes, Dll)
+    }
+}
+
+# Short lines for the PC report's health checks (nothing when all is fine).
+# -Status / -Evidence are only passed by the self-test.
+function Get-RuntimeHealthChecks {
+    param($Status, $Evidence)
+    $results = New-Object System.Collections.Generic.List[object]
+    $where = " - $($Script:RuntimeWhere)"
+    try {
+        if ($null -eq $Status) { $Status = Get-RuntimeStatus }
+        if ($null -eq $Evidence) { $Evidence = Get-RuntimeCrashEvidence }
+        $rts = @($Status.Runtimes | Where-Object { $_ })
+        foreach ($rt in @($rts | Where-Object { -not $_.Installed })) {
+            $results.Add([pscustomobject]@{ Status = 'WARN'; Text = "Visual C++ runtime ($($rt.Arch)) is missing - many games and launchers need it$where" })
+        }
+        $old = @($rts | Where-Object { $_.Installed -and $_.Outdated })
+        if ($old.Count) {
+            $lowest = @($old | Sort-Object -Property { ConvertFrom-VcVersion ([string]$_.Version) })[0]
+            $archText = @($old | ForEach-Object { $_.Arch }) -join ', '
+            $results.Add([pscustomobject]@{ Status = 'WARN'; Text = "Visual C++ runtime ($archText) is outdated ($(Format-VcVersion $lowest.Version -Short)) - apps built with newer tools can crash$where" })
+        }
+        $needsFix = @($rts | Where-Object { -not $_.Installed -or $_.Outdated }).Count -gt 0
+        $days = 30
+        if ($Evidence -and $Evidence.Days) { $days = [int]$Evidence.Days }
+        # With an up-to-date runtime, a crash inside it is usually the app's own bug - so only INFO then
+        $crashStatus = 'INFO'
+        if ($needsFix) { $crashStatus = 'WARN' }
+        foreach ($c in @($Evidence.VcCrashes | Where-Object { $_ } | Select-Object -First 3)) {
+            $results.Add([pscustomobject]@{ Status = $crashStatus; Text = "$($c.App) crashed $($c.Times) time(s) inside the Visual C++ runtime in the last $days days$where" })
+        }
+        foreach ($m in @($Evidence.MissingDlls | Where-Object { $_ } | Select-Object -First 3)) {
+            $who = 'A program'
+            $apps = @($m.Apps | Where-Object { $_ })
+            if ($apps.Count) { $who = (@($apps | Select-Object -First 2)) -join ', ' }
+            switch ([string]$m.Kind) {
+                'VC'      { $what = "$($m.Dll) (Visual C++ runtime)" }
+                'VCOld'   { $what = "$($m.Dll) (an older Visual C++ runtime)" }
+                'DirectX' {
+                    if ($Status.DirectX9) { $what = "$($m.Dll) (old DirectX file)" }
+                    else { $what = "$($m.Dll) (old DirectX file - the DirectX End-User Runtime isn't installed)" }
+                }
+                default   { $what = [string]$m.Dll }
+            }
+            $results.Add([pscustomobject]@{ Status = 'INFO'; Text = "$who couldn't start because $what was missing ($($m.Times) time(s) in the last $days days)$where" })
+        }
+    } catch { Write-Log "HEALTH runtime check failed: $($_.Exception.Message)" }
+    return $results.ToArray()
+}
+
+# PC check-up menu: "Fix games that won't start"
+function Invoke-RuntimeFix {
+    Section "Fix games that won't start (Visual C++ / DirectX)"
+    Write-Host "   Checking the Visual C++ runtimes and recent crashes (nothing is changed yet)..." -ForegroundColor Gray
+    $st = Get-RuntimeStatus
+    $ev = $null
+    try { $ev = Get-RuntimeCrashEvidence } catch { Write-Log "RUNTIME evidence failed: $($_.Exception.Message)" }
+    $rts = @($st.Runtimes | Where-Object { $_ })
+
+    foreach ($rt in $rts) {
+        $label = "Visual C++ 2015-2022 runtime ($($rt.Arch))"
+        if (-not $rt.Installed)  { Warn "${label}: missing" }
+        elseif ($rt.Outdated)    { Warn "${label}: $(Format-VcVersion $rt.Version) - outdated (apps built with current tools need 14.40 or newer)" }
+        elseif ($rt.Version)     { Done "${label}: $(Format-VcVersion $rt.Version)" }
+        else                     { Done "${label}: installed" }
+    }
+    $vcCrashes = @()
+    $missing   = @()
+    if ($ev) {
+        $vcCrashes = @($ev.VcCrashes | Where-Object { $_ })
+        $missing   = @($ev.MissingDlls | Where-Object { $_ })
+    }
+    if ($vcCrashes.Count -or $missing.Count) {
+        Write-Host ""
+        Write-Host "   In the last $($ev.Days) days:" -ForegroundColor White
+        foreach ($c in @($vcCrashes | Select-Object -First 5)) {
+            Info "- $($c.App) crashed $($c.Times) time(s) inside the Visual C++ runtime ($($c.Module))"
+        }
+        foreach ($m in $missing) {
+            $apps = @($m.Apps | Where-Object { $_ })
+            $forApps = ''
+            if ($apps.Count) { $forApps = " (" + ((@($apps | Select-Object -First 3)) -join ', ') + ")" }
+            Info "- Windows said '$($m.Dll) is missing' $($m.Times) time(s)$forApps"
+        }
+    }
+
+    $dxMissing = @($missing | Where-Object { $_.Kind -eq 'DirectX' })
+    if ($dxMissing.Count) {
+        Write-Host ""
+        Warn "A game needs the old DirectX files ($((@($dxMissing | ForEach-Object { $_.Dll })) -join ', '))"
+        Info "Install the DirectX End-User Runtime from Microsoft (search 'DirectX End-User Runtime Web Installer' on microsoft.com)"
+    }
+    $oldVc = @($missing | Where-Object { $_.Kind -eq 'VCOld' })
+    if ($oldVc.Count) {
+        Write-Host ""
+        Warn "A program needs an older Visual C++ runtime ($((@($oldVc | ForEach-Object { $_.Dll })) -join ', '))"
+        Info "Reinstall that program (it usually brings it along), or get that version from Microsoft's 'Visual C++ Redistributable' download page."
+    }
+
+    $todo = @($rts | Where-Object { -not $_.Installed -or $_.Outdated })
+    if ($todo.Count -eq 0) {
+        Write-Host ""
+        Done "The Visual C++ runtimes are installed and up to date."
+        if ($vcCrashes.Count) { Info "So the crashes above are most likely a bug in the app itself - update it, or verify/repair its files in Steam or its launcher." }
+        return
+    }
+
+    $wgExe = $null
+    try { $wgExe = Get-WingetExe } catch {}
+    if (-not $wgExe) {
+        Write-Host ""
+        Info "winget isn't available on this PC - download and run these from Microsoft:"
+        foreach ($rt in $todo) { Info "  Visual C++ runtime ($($rt.Arch)): $($rt.Url)" }
+        return
+    }
+    try { Get-WingetVersion $wgExe | Out-Null } catch {}
+
+    $Script:CurrentRecord = $null   # installs are not tweaks: nothing goes in the undo journal
+    $previewHeader = $false
+    $okCount = 0
+    foreach ($rt in $todo) {
+        $what = "Install the Visual C++ runtime ($($rt.Arch))"
+        if ($rt.Installed) { $what = "Update the Visual C++ runtime ($($rt.Arch)) from $(Format-VcVersion $rt.Version) to the latest" }
+        if (-not (Ask "${what}?" 'REC' "Free, from Microsoft, installed with winget (needs internet).`nCan't be undone automatically, but it's safe to keep - nothing is uninstalled.")) {
+            Skip $what
+            continue
+        }
+        if ($Script:NonInteractive) { continue }   # never install from the self-test
+        if ($Script:Preview -and -not $previewHeader) {
+            $Script:PreviewLog.Add("")
+            $Script:PreviewLog.Add("== Fix games that won't start (Visual C++ runtimes) ==")
+            $previewHeader = $true
+        }
+        # An installed-but-old runtime: if "install" doesn't update it, try "upgrade"
+        $verbs = @('install')
+        if ($rt.Installed) { $verbs += 'upgrade' }
+        $after = $null
+        $fixed = $false
+        foreach ($verb in $verbs) {
+            $wgArgs = @($verb, '--id', $rt.WingetId, '--exact', '--silent', '--accept-package-agreements', '--accept-source-agreements')
+            if ($Script:WingetSupportsNoInteractivity) { $wgArgs += '--disable-interactivity' }
+            $verbText = 'Install'
+            if ($verb -eq 'upgrade') { $verbText = 'Upgrade' }
+            $Script:RuntimeLastExit = $null
+            if (-not $Script:Preview) { Pink "     $verbText Visual C++ runtime ($($rt.Arch))..." }
+            try {
+                Invoke-Step "$verbText Microsoft Visual C++ 2015-2022 runtime ($($rt.Arch)) with winget - can't be undone automatically" {
+                    & $wgExe @wgArgs | Out-Host
+                    $Script:RuntimeLastExit = $LASTEXITCODE
+                }
+            } catch {
+                Write-Log "winget $verb $($rt.WingetId) failed: $($_.Exception.Message)"
+            }
+            if ($Script:Preview) { break }
+            Write-Log "winget $verb $($rt.WingetId) exit code $($Script:RuntimeLastExit)"
+            # 3010 / 1641 = installed, restart needed. Success itself is judged by checking again
+            # (the exit code isn't reliable: 1638 means a newer one was already there).
+            if ($Script:RuntimeLastExit -eq 3010 -or $Script:RuntimeLastExit -eq 1641) { $Script:NeedsReboot = $true }
+            $after = @(@((Get-RuntimeStatus).Runtimes) | Where-Object { $_ -and $_.Arch -eq $rt.Arch }) | Select-Object -First 1
+            if ($after -and $after.Installed -and -not $after.Outdated) { $fixed = $true; break }
+        }
+        if ($Script:Preview) { continue }
+        if ($fixed) {
+            $okCount++
+            Done "Visual C++ runtime ($($rt.Arch)): now $(Format-VcVersion $after.Version)"
+        } else {
+            Warn "couldn't install the Visual C++ runtime ($($rt.Arch)) - download it from Microsoft: $($rt.Url)"
+            $Script:Failed.Add("Visual C++ runtime ($($rt.Arch))")
+        }
+    }
+
+    if ($Script:Preview) { Save-PreviewReport; return }
+    if ($okCount -gt 0) {
+        $Script:Applied.Add("Installed/updated $okCount Visual C++ runtime(s)")
+        Write-Host ""
+        if ($Script:NeedsReboot) { Info "Restart your PC, then try the game again." }
+        else { Info "Try the game again. If it still won't start, restart the PC first." }
+    }
+}
+
+# Self-test: version parsing, outdated rule, DLL mapping, health lines from
+# made-up data, real read-only checks. Never installs anything.
+function Test-RuntimeCheck {
+    $fails = 0
+    $check = {
+        param([string]$Name, [scriptblock]$Block)
+        $ok = $false
+        try { $ok = [bool](& $Block) } catch { $Name = "$Name ($($_.Exception.Message))" }
+        Write-TestResult $ok "Runtime check: $Name"
+        if ($ok) { return 0 } else { return 1 }
+    }
+
+    $fails += & $check "'v14.40.33810.00' -> 14.40.33810.0" {
+        $v = ConvertFrom-VcVersion 'v14.40.33810.00'
+        ($v -is [version]) -and $v -eq (New-Object System.Version(14, 40, 33810, 0))
+    }
+    $fails += & $check "' V14.29.30139.00 ' -> 14.29.30139.0" { (ConvertFrom-VcVersion ' V14.29.30139.00 ') -eq (New-Object System.Version(14, 29, 30139, 0)) }
+    $fails += & $check "'14.36.32532' -> 14.36.32532.0"       { (ConvertFrom-VcVersion '14.36.32532') -eq (New-Object System.Version(14, 36, 32532, 0)) }
+    $fails += & $check "'' and 'not a version' -> nothing"     { ($null -eq (ConvertFrom-VcVersion '')) -and ($null -eq (ConvertFrom-VcVersion 'not a version')) }
+    $fails += & $check '14.36 is outdated'                     { Test-VcRuntimeOutdated 'v14.36.32532.00' }
+    $fails += & $check '14.40 is not outdated'                 { -not (Test-VcRuntimeOutdated 'v14.40.33810.00') }
+    $fails += & $check "[version]'14.40' is not outdated"      { -not (Test-VcRuntimeOutdated ([version]'14.40')) }
+    $fails += & $check '14.42 is not outdated'                 { -not (Test-VcRuntimeOutdated ([version]'14.42.34433.0')) }
+    $fails += & $check 'unknown version is not outdated'       { -not (Test-VcRuntimeOutdated $null) }
+    $fails += & $check "'MSVCP140.dll' -> VC"                  { (Get-RuntimeForModule 'MSVCP140.dll') -eq 'VC' }
+    $fails += & $check "'VCRUNTIME140_1.dll' -> VC"            { (Get-RuntimeForModule 'VCRUNTIME140_1.dll') -eq 'VC' }
+    $fails += & $check "full path to msvcp140.dll -> VC"       { (Get-RuntimeForModule 'C:\Windows\System32\msvcp140.dll') -eq 'VC' }
+    $fails += & $check "'d3dx9_43.dll' -> DirectX"             { (Get-RuntimeForModule 'd3dx9_43.dll') -eq 'DirectX' }
+    $fails += & $check "'XINPUT1_3.DLL' -> DirectX"            { (Get-RuntimeForModule 'XINPUT1_3.DLL') -eq 'DirectX' }
+    $fails += & $check "'msvcr120.dll' -> VCOld"               { (Get-RuntimeForModule 'msvcr120.dll') -eq 'VCOld' }
+    $fails += & $check "'kernel32.dll' -> nothing"             { $null -eq (Get-RuntimeForModule 'kernel32.dll') }
+    $fails += & $check 'popup text: DLL name found' {
+        $t = 'Game.exe - System Error The code execution cannot proceed because MSVCP140.dll was not found. Reinstalling the program may fix this problem.'
+        ($t -match $Script:RuntimePopupPattern) -and $Matches[1] -eq 'MSVCP140.dll'
+    }
+
+    $tail = "PC check-up > Fix games that won't start"
+    $fails += & $check 'health lines from made-up data (x86 missing, x64 14.36, crashes, DirectX popup)' {
+        $fakeStatus = [pscustomobject]@{
+            Runtimes = @(
+                [pscustomobject]@{ Arch = 'x64'; Installed = $true;  Version = (New-Object System.Version(14, 36, 32532, 0)); Outdated = $true }
+                [pscustomobject]@{ Arch = 'x86'; Installed = $false; Version = $null; Outdated = $false }
+            )
+            DirectX9 = $false
+        }
+        $fakeEv = [pscustomobject]@{
+            Days        = 30
+            VcCrashes   = @([pscustomobject]@{ App = 'Game.exe'; Times = 3; Module = 'msvcp140.dll' })
+            MissingDlls = @([pscustomobject]@{ Dll = 'd3dx9_43.dll'; Kind = 'DirectX'; Times = 1; Apps = @('OldGame.exe') })
+        }
+        $h = @(Get-RuntimeHealthChecks -Status $fakeStatus -Evidence $fakeEv)
+        if ($h.Count -ne 4) { throw "expected 4 lines, got $($h.Count)" }
+        $texts = @($h | ForEach-Object { [string]$_.Text })
+        if (-not @($texts | Where-Object { $_ -match '^Visual C\+\+ runtime \(x86\) is missing' }).Count) { throw 'no x86 missing line' }
+        if (-not @($texts | Where-Object { $_ -match 'Visual C\+\+ runtime \(x64\) is outdated \(14\.36\)' }).Count) { throw 'no outdated line' }
+        if (-not @($h | Where-Object { $_.Status -eq 'WARN' -and $_.Text -match '^Game\.exe crashed 3 time' }).Count) { throw 'no crash line' }
+        if (-not @($h | Where-Object { $_.Status -eq 'INFO' -and $_.Text -match 'd3dx9_43\.dll' }).Count) { throw 'no DirectX line' }
+        foreach ($t in $texts) { if (-not $t.EndsWith($tail)) { throw "line doesn't point to the fix: $t" } }
+        $true
+    }
+    $fails += & $check 'no health lines when everything is fine' {
+        $okStatus = [pscustomobject]@{
+            Runtimes = @([pscustomobject]@{ Arch = 'x64'; Installed = $true; Version = (New-Object System.Version(14, 40, 33810, 0)); Outdated = $false })
+            DirectX9 = $true
+        }
+        $noEv = [pscustomobject]@{ Days = 30; VcCrashes = @(); MissingDlls = @() }
+        @(Get-RuntimeHealthChecks -Status $okStatus -Evidence $noEv).Count -eq 0
+    }
+    $fails += & $check 'Get-RuntimeStatus reads this PC' {
+        $s = Get-RuntimeStatus
+        $rts = @($s.Runtimes | Where-Object { $_ })
+        if ($rts.Count -lt 1) { throw 'no runtimes listed' }
+        if ([Environment]::Is64BitOperatingSystem -and (@($rts | ForEach-Object { $_.Arch }) -notcontains 'x64' -or @($rts | ForEach-Object { $_.Arch }) -notcontains 'x86')) { throw 'x64/x86 not both listed' }
+        foreach ($rt in $rts) {
+            if (@('x64', 'x86', 'arm64') -notcontains $rt.Arch) { throw "bad arch $($rt.Arch)" }
+            if ($rt.Installed -isnot [bool] -or $rt.Outdated -isnot [bool]) { throw 'Installed/Outdated not true/false' }
+            if ($null -ne $rt.Version -and $rt.Version -isnot [version]) { throw 'Version is not a version' }
+            Write-Host ("         {0}: installed={1} version={2} ({3})" -f $rt.Arch, $rt.Installed, (Format-VcVersion $rt.Version), $rt.Source)
+        }
+        if ($s.DirectX9 -isnot [bool]) { throw 'DirectX9 not true/false' }
+        $true
+    }
+    $fails += & $check 'Get-RuntimeCrashEvidence runs' {
+        $e = Get-RuntimeCrashEvidence
+        if ($null -eq $e) { throw 'returned nothing' }
+        Write-Host ("         {0} app(s) crashed in the VC++ runtime, {1} missing-DLL popup(s)" -f @($e.VcCrashes).Count, @($e.MissingDlls).Count)
+        $true
+    }
+    $fails += & $check 'Get-RuntimeHealthChecks runs on this PC' {
+        foreach ($c in @(Get-RuntimeHealthChecks)) {
+            if (@('OK', 'WARN', 'INFO') -notcontains $c.Status -or -not $c.Text) { throw "bad item: $($c.Status) $($c.Text)" }
+        }
+        $true
+    }
+    $fails += & $check 'Invoke-RuntimeFix installs nothing in non-interactive mode' {
+        $wasNI = $Script:NonInteractive
+        $appliedBefore = $Script:Applied.Count
+        $Script:RuntimeLastExit = 'not run'
+        try {
+            $Script:NonInteractive = $true
+            Invoke-RuntimeFix | Out-Null
+        } finally { $Script:NonInteractive = $wasNI }
+        if ($Script:RuntimeLastExit -ne 'not run') { throw 'winget was run' }
+        $Script:RuntimeLastExit = $null
+        $Script:Applied.Count -eq $appliedBefore
+    }
+    return [int]$fails
+}
+
+# ============================================================
 # SELF-TEST (run by GitHub Actions on a real Windows machine)
 #   -SelfTest              : scan + preview every tweak, change nothing
 #   -SelfTest -RoundTrip   : also APPLY every tweak, UNDO it, and check
@@ -7931,6 +8415,7 @@ function Invoke-SelfTest {
     $failures += [int](Test-DeviceCheck)
     $failures += [int](Test-DisplayCheck)
     $failures += [int](Test-SupportStatus)
+    $failures += [int](Test-RuntimeCheck)
 
     Write-Host ""
     if ($failures -eq 0) { Write-Host "SELF-TEST PASSED" -ForegroundColor Green; return 0 }
