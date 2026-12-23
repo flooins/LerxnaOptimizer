@@ -5075,7 +5075,7 @@ function Invoke-DriftCheck {
 
     if (-not $Script:Sys) { $Script:Sys = Get-SystemProfile }
     Initialize-Tweaks | Out-Null
-    # $safe: can be re-applied from here. $manual: removes apps / needs care - never re-run from here.
+    # $safe: can be re-applied from here. $manual: removes apps / repair / needs care - never re-run from here.
     $safe   = New-Object System.Collections.Generic.List[object]
     $manual = New-Object System.Collections.Generic.List[string]
     $cant   = New-Object System.Collections.Generic.List[string]
@@ -5083,11 +5083,17 @@ function Invoke-DriftCheck {
         $t = Get-DriftTweak $d.Title
         if (-not $t) { $cant.Add([string]$d.Title); continue }
         if (Test-DriftReapplySafe $t) { $safe.Add([pscustomobject]@{ Tweak = $t; Title = [string]$d.Title; Mine = ([int]$d.Mine -gt 0) }) }
-        else { $manual.Add([string]$d.Title) }
+        else {
+            # Say why it isn't re-applied: app removal, a repair tweak, or one with a warning
+            $why = 'it needs care - see its warning'
+            if ($t.Interactive -or [string]$t.Title -match '^Remove ') { $why = 'it removes apps' }
+            elseif ([string]$t.Cat -eq 'Fix problems found on your PC') { $why = 'it changes Windows repair settings' }
+            $manual.Add("$($d.Title) - not re-applied automatically ($why)")
+        }
     }
     if ($cant.Count -gt 0 -or $manual.Count -gt 0) { Write-Host "" }
     foreach ($c in $cant) { Info "$c - can't re-apply (no longer applies to this PC)" }
-    foreach ($m in $manual) { Info "$m - not re-applied automatically (it removes apps or needs care - see its warning). Re-apply it from System tweaks (option 2) if you want." }
+    foreach ($m in $manual) { Info "$m. Re-apply it from System tweaks (option 2) if you want." }
     if ($safe.Count -eq 0) { return }
 
     $note = "Only puts back what the tweaks set. Undo still takes your PC back to how it was before."
@@ -7049,11 +7055,13 @@ $Script:VirtualDisplayPattern = 'Remote Display|Hyper-V|Parsec|Virtual Display|M
 # Loads the user32 helper once. Returns $true if it is available.
 function Initialize-DisplayInfoType {
     if ('Lerxna.DisplayInfo' -as [type]) { return $true }
+    if ($Script:DisplayInfoFailed) { return $false }
     try {
         Add-Type -TypeDefinition $Script:DisplayInfoSource -Language CSharp -ErrorAction Stop | Out-Null
         return [bool]('Lerxna.DisplayInfo' -as [type])
     } catch {
         Write-Log "DISPLAY Add-Type failed: $($_.Exception.Message)"
+        $Script:DisplayInfoFailed = $true
         return $false
     }
 }
@@ -7138,7 +7146,11 @@ function Get-DisplayAdvice {
     # Refresh rate: only compare modes at the current resolution. Small gaps
     # (59 vs 60, 143 vs 144) are the same rate reported two ways.
     if ($curHz -gt 1 -and $maxHz -ge 75 -and ($maxHz - $curHz) -ge 15) {
-        $text = "Display '$name' runs at $curHz Hz but supports $maxHz Hz at this resolution - Settings > System > Display > Advanced display > Choose a refresh rate (also check the game's own setting)"
+        $build = 0
+        if ($Script:Sys -and $Script:Sys.Build) { $build = [int]$Script:Sys.Build } elseif ($OSBuild) { $build = [int]$OSBuild }
+        $where = 'Settings > System > Display > Advanced display > Choose a refresh rate'
+        if ($build -gt 0 -and $build -lt 22000) { $where = 'Settings > System > Display > Advanced display settings > Refresh rate' }
+        $text = "Display '$name' runs at $curHz Hz but supports $maxHz Hz at this resolution - $where (also check the game's own setting)"
         if ($OnBattery) {
             return [pscustomobject]@{ Status = 'INFO'; Text = "$text. You are on battery - laptops often drop to $curHz Hz on battery on purpose to save power." }
         }
@@ -8062,14 +8074,25 @@ function Get-RuntimeHealthChecks {
         if ($null -eq $Status) { $Status = Get-RuntimeStatus }
         if ($null -eq $Evidence) { $Evidence = Get-RuntimeCrashEvidence }
         $rts = @($Status.Runtimes | Where-Object { $_ })
+        # Missing / outdated is only a warning when something actually failed
+        # because of it (a crash inside it or a "VC DLL missing" popup); a missing x64 one always is
+        $hasVcEvidence = $false
+        if ($Evidence) {
+            if (@($Evidence.VcCrashes | Where-Object { $_ }).Count) { $hasVcEvidence = $true }
+            if (@($Evidence.MissingDlls | Where-Object { $_ -and [string]$_.Kind -eq 'VC' }).Count) { $hasVcEvidence = $true }
+        }
+        $rtStatus = 'INFO'
+        if ($hasVcEvidence) { $rtStatus = 'WARN' }
         foreach ($rt in @($rts | Where-Object { -not $_.Installed })) {
-            $results.Add([pscustomobject]@{ Status = 'WARN'; Text = "Visual C++ runtime ($($rt.Arch)) is missing - many games and launchers need it$where" })
+            $missStatus = $rtStatus
+            if ([string]$rt.Arch -eq 'x64') { $missStatus = 'WARN' }
+            $results.Add([pscustomobject]@{ Status = $missStatus; Text = "Visual C++ runtime ($($rt.Arch)) is missing - many games and launchers need it$where" })
         }
         $old = @($rts | Where-Object { $_.Installed -and $_.Outdated })
         if ($old.Count) {
             $lowest = @($old | Sort-Object -Property { ConvertFrom-VcVersion ([string]$_.Version) })[0]
             $archText = @($old | ForEach-Object { $_.Arch }) -join ', '
-            $results.Add([pscustomobject]@{ Status = 'WARN'; Text = "Visual C++ runtime ($archText) is outdated ($(Format-VcVersion $lowest.Version -Short)) - apps built with newer tools can crash$where" })
+            $results.Add([pscustomobject]@{ Status = $rtStatus; Text = "Visual C++ runtime ($archText) is outdated ($(Format-VcVersion $lowest.Version -Short)) - apps built with newer tools can crash$where" })
         }
         $needsFix = @($rts | Where-Object { -not $_.Installed -or $_.Outdated }).Count -gt 0
         $days = 30
@@ -8282,11 +8305,29 @@ function Test-RuntimeCheck {
         $h = @(Get-RuntimeHealthChecks -Status $fakeStatus -Evidence $fakeEv)
         if ($h.Count -ne 4) { throw "expected 4 lines, got $($h.Count)" }
         $texts = @($h | ForEach-Object { [string]$_.Text })
-        if (-not @($texts | Where-Object { $_ -match '^Visual C\+\+ runtime \(x86\) is missing' }).Count) { throw 'no x86 missing line' }
-        if (-not @($texts | Where-Object { $_ -match 'Visual C\+\+ runtime \(x64\) is outdated \(14\.36\)' }).Count) { throw 'no outdated line' }
+        if (-not @($h | Where-Object { $_.Status -eq 'WARN' -and $_.Text -match '^Visual C\+\+ runtime \(x86\) is missing' }).Count) { throw 'no x86 missing WARN line (crash evidence)' }
+        if (-not @($h | Where-Object { $_.Status -eq 'WARN' -and $_.Text -match 'Visual C\+\+ runtime \(x64\) is outdated \(14\.36\)' }).Count) { throw 'no outdated WARN line (crash evidence)' }
         if (-not @($h | Where-Object { $_.Status -eq 'WARN' -and $_.Text -match '^Game\.exe crashed 3 time' }).Count) { throw 'no crash line' }
         if (-not @($h | Where-Object { $_.Status -eq 'INFO' -and $_.Text -match 'd3dx9_43\.dll' }).Count) { throw 'no DirectX line' }
         foreach ($t in $texts) { if (-not $t.EndsWith($tail)) { throw "line doesn't point to the fix: $t" } }
+        $true
+    }
+    $fails += & $check 'x86 missing / x64 outdated with no crash or popup -> INFO; x64 missing -> WARN' {
+        $noEv = [pscustomobject]@{ Days = 30; VcCrashes = @(); MissingDlls = @([pscustomobject]@{ Dll = 'd3dx9_43.dll'; Kind = 'DirectX'; Times = 1; Apps = @() }) }
+        $st1 = [pscustomobject]@{
+            Runtimes = @(
+                [pscustomobject]@{ Arch = 'x64'; Installed = $true;  Version = (New-Object System.Version(14, 36, 32532, 0)); Outdated = $true }
+                [pscustomobject]@{ Arch = 'x86'; Installed = $false; Version = $null; Outdated = $false }
+            )
+            DirectX9 = $true
+        }
+        $h1 = @(Get-RuntimeHealthChecks -Status $st1 -Evidence $noEv)
+        if (-not @($h1 | Where-Object { $_.Status -eq 'INFO' -and $_.Text -match '\(x86\) is missing' }).Count) { throw 'x86 missing is not INFO' }
+        if (-not @($h1 | Where-Object { $_.Status -eq 'INFO' -and $_.Text -match '\(x64\) is outdated' }).Count) { throw 'outdated is not INFO' }
+        if (@($h1 | Where-Object { $_.Status -eq 'WARN' }).Count) { throw 'a WARN without evidence' }
+        $st2 = [pscustomobject]@{ Runtimes = @([pscustomobject]@{ Arch = 'x64'; Installed = $false; Version = $null; Outdated = $false }); DirectX9 = $true }
+        $h2 = @(Get-RuntimeHealthChecks -Status $st2 -Evidence $noEv)
+        if (-not @($h2 | Where-Object { $_.Status -eq 'WARN' -and $_.Text -match '\(x64\) is missing' }).Count) { throw 'x64 missing is not WARN' }
         $true
     }
     $fails += & $check 'no health lines when everything is fine' {
@@ -8621,7 +8662,15 @@ function Invoke-SlowNowClose {
     if (-not (Ask "Close ${name}?" 'CAUTION' 'Unsaved work in it will be lost.')) { Skip "Closing $name"; return }
     if ($Script:Preview) { Add-PreviewLine 'would close' "$name ($($g.Instances) process(es))"; return }
     $closed = 0
+    $want = ($name -replace '\.exe$', '').ToLower()
     foreach ($procId in @($g.Pids)) {
+        # The PIDs were saved when measuring; Windows may have given one to another program since
+        $now = $null
+        try { $now = [string](Get-Process -Id $procId -ErrorAction SilentlyContinue).ProcessName } catch {}
+        if (-not $now -or ($now -replace '\.exe$', '').ToLower() -ne $want) {
+            Info "Skipped PID $procId - it is no longer $name (it closed already or is another program now)"
+            continue
+        }
         try { Stop-Process -Id $procId -Force -ErrorAction Stop; $closed++ }
         catch { Write-Log "SlowNow: couldn't close $name (PID ${procId}): $($_.Exception.Message)" }
     }
@@ -8978,9 +9027,18 @@ function Get-WlanInfoFromText {
     param([string[]]$Lines)
     $info = [pscustomobject]@{ Signal = $null; Radio = $null; BandGHz = $null; Channel = $null }
     if ($null -eq $Lines) { return $info }
+    # The SSID label is not translated; a network named "75%" must not be read as the signal
+    $ssid = $null
+    foreach ($raw in $Lines) {
+        if ([string]$raw -match '^\s*SSID\s*:\s*(.*?)\s*$') { $ssid = [string]$Matches[1]; break }
+    }
     foreach ($raw in $Lines) {
         $line = [string]$raw
-        if ($null -eq $info.Signal) {
+        $isNameLine = ($line -match '^\s*SSID\s*:')
+        if (-not $isNameLine -and $null -ne $ssid -and $ssid -ne '' -and $line -match ':\s*(.*?)\s*$') {
+            $isNameLine = ([string]$Matches[1] -eq $ssid)
+        }
+        if ($null -eq $info.Signal -and -not $isNameLine) {
             if ($line -match ':\s*(\d{1,3})\s*%\s*$') {
                 $n = [int]$Matches[1]
                 if ($n -le 100) { $info.Signal = $n }
@@ -8989,10 +9047,10 @@ function Get-WlanInfoFromText {
                 if ($n -le 100) { $info.Signal = $n }
             }
         }
-        if (-not $info.Radio -and $line -match ':\s*(802\.11[a-z0-9]+)\s*$') {
+        if (-not $info.Radio -and -not $isNameLine -and $line -match ':\s*(802\.11[a-z0-9]+)\s*$') {
             $info.Radio = ([string]$Matches[1]).ToLower()
         }
-        if ($null -eq $info.BandGHz -and $line -match ':\s*(\d+([.,]\d+)?)\s*GHz\s*$') {
+        if ($null -eq $info.BandGHz -and -not $isNameLine -and $line -match ':\s*(\d+([.,]\d+)?)\s*GHz\s*$') {
             $num = ([string]$Matches[1]) -replace ',', '.'
             $val = 0.0
             if ([double]::TryParse($num, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$val)) {
@@ -9008,9 +9066,12 @@ function Get-WlanInfoFromText {
 
 # Advice texts for the Wi-Fi details (empty when everything is fine)
 function Get-WlanAdvice {
-    param($Info)
+    param($Info, [int]$Build = 0)
     $out = New-Object System.Collections.Generic.List[string]
     if (-not $Info -or $null -eq $Info.Signal) { return $out.ToArray() }
+    if ($Build -le 0) {
+        if ($Script:Sys -and $Script:Sys.Build) { $Build = [int]$Script:Sys.Build } elseif ($OSBuild) { $Build = [int]$OSBuild }
+    }
     if ($Info.Signal -lt 60) {
         $out.Add("Weak Wi-Fi signal ($($Info.Signal)%) - move closer to the router or use a cable")
     }
@@ -9018,8 +9079,10 @@ function Get-WlanAdvice {
     if ($null -ne $Info.BandGHz) {
         $is24 = ($Info.BandGHz -lt 3)
     } elseif ($null -ne $Info.Channel -and $Info.Channel -ge 1 -and $Info.Channel -le 14) {
-        # Channels 1-14 are 2.4 GHz unless the radio is Wi-Fi 6E/7 (6 GHz reuses low channel numbers)
-        $is24 = -not ([string]$Info.Radio -match '802\.11(ax|be)')
+        # Channels 1-14 are 2.4 GHz. Only Windows 11 can use 6 GHz (Wi-Fi 6E/7 reuses
+        # low channel numbers there); Windows 10 has no 6 GHz and prints no Band line.
+        $is24 = $true
+        if ($Build -ge 22000 -and [string]$Info.Radio -match '802\.11(ax|be)') { $is24 = $false }
     }
     if ($is24) {
         if ([string]$Info.Radio -match '802\.11(ac|ax|be)') {
@@ -9429,6 +9492,26 @@ function Test-NetworkCheck {
     $advDe = @(Get-WlanAdvice $wDe)
     $ok = ($advEn.Count -eq 2 -and $advEn[0] -match 'Weak' -and $advEn[1] -match '5 GHz network$' -and $advDe.Count -eq 0)
     Write-TestResult $ok "Network check: Wi-Fi advice (weak signal + 2.4 GHz found, nothing for a good 5 GHz link)"
+    if (-not $ok) { $fails++ }
+    # A network named "75%" is not the signal (BSSID line present too)
+    $wPct = $null
+    try {
+        $wPct = Get-WlanInfoFromText -Lines @(
+            '    SSID                   : 75%'
+            '    BSSID                  : aa:bb:cc:dd:ee:ff'
+            '    Radio type             : 802.11n'
+            '    Signal                 : 52%'
+            '    Profile                : 75%'
+        )
+    } catch {}
+    $ok = [bool]($wPct -and $wPct.Signal -eq 52)
+    Write-TestResult $ok "Network check: SSID '75%' is not read as the signal (got $($wPct.Signal), want 52)"
+    if (-not $ok) { $fails++ }
+    # Windows 10 prints no Band line: Wi-Fi 6 on channel 6 is 2.4 GHz
+    $w10 = [pscustomobject]@{ Signal = 80; Radio = '802.11ax'; BandGHz = $null; Channel = 6 }
+    $adv10 = @(Get-WlanAdvice $w10 -Build 19045)
+    $ok = ($adv10.Count -eq 1 -and $adv10[0] -match '2\.4 GHz' -and $adv10[0] -match '5 GHz network$')
+    Write-TestResult $ok "Network check: Windows 10, 802.11ax on channel 6 with no band gives 2.4 GHz advice"
     if (-not $ok) { $fails++ }
 
     # VPN names
