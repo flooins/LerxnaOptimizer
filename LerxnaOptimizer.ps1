@@ -1528,6 +1528,7 @@ function Invoke-AppRemoval {
 function Initialize-Tweaks {
     $s    = $Script:Sys
     $hib  = Get-HiberInfo
+    $mi   = Get-MemoryIntegrityState
     $bloatTargets = @(Get-BloatServiceTargets)
     $bloatLabels  = @($bloatTargets | ForEach-Object { $_.Label } | Select-Object -Unique)
     $laptopWarn   = if ($s.IsLaptop) { "`nYou're on a laptop: this uses more battery." } else { '' }
@@ -1653,6 +1654,12 @@ function Initialize-Tweaks {
            Q = 'Turn on Hardware-accelerated GPU scheduling (HAGS)?'
            Note = "Can lower input lag; needed for DLSS Frame Generation. Needs a restart.`nOn a few older GPUs/drivers it can cause stutter - you can turn it off in Settings > Display > Graphics."
            Action = { Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' 'HwSchMode' 2 } }
+
+        @{ Cat = 'Gaming'; Title = 'Turn off Memory Integrity'; Caution = $true; Reboot = $true
+           Show = ($mi.Running -and -not $mi.Managed)
+           Q = 'Turn off Memory Integrity (Core isolation)? Can give a few % more FPS.'
+           Note = "Makes the PC less protected against malicious drivers.`nSome anti-cheats and work/school PCs require it - turn it back on in Windows Security > Device security, or with Undo. Needs a restart."
+           Action = { Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' 'Enabled' 0 } }
 
         @{ Cat = 'Gaming'; Title = 'Turn off mouse acceleration'
            Q = "Turn off mouse acceleration ('Enhance pointer precision')?"
@@ -2949,6 +2956,70 @@ function Complete-Run {
 }
 
 # ============================================================
+# MEMORY INTEGRITY (Core isolation / HVCI) - detection for the gaming tweak
+# ============================================================
+# Running: Windows reports HVCI (security service 2) as running right now.
+# Managed: a Group Policy / MDM setting or a UEFI lock controls it, so
+#          changing the registry toggle would be ignored.
+function Get-MemoryIntegrityState {
+    $running = $false
+    $managed = $false
+    try {
+        $dg = Get-CimSafe 'Win32_DeviceGuard' -Namespace 'root/Microsoft/Windows/DeviceGuard' | Select-Object -First 1
+        if ($dg) { $running = [bool](@($dg.SecurityServicesRunning) -contains 2) }
+    } catch { $running = $false }
+    try {
+        $policy = Get-RegValue 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeviceGuard' 'HypervisorEnforcedCodeIntegrity'
+        $locked = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' 'Locked'
+        $managed = [bool](($null -ne $policy) -or ($locked -eq 1))
+    } catch { $managed = $false }
+    return @{ Running = [bool]$running; Managed = [bool]$managed }
+}
+
+function Test-MemoryIntegrityTweak {
+    param([switch]$RoundTrip)
+    $fails = 0
+
+    $state = $null
+    $threw = $false
+    try { $state = Get-MemoryIntegrityState } catch { $threw = $true }
+    $ok = (-not $threw)
+    Write-TestResult $ok 'Memory Integrity: detection does not throw'
+    if (-not $ok) { $fails++ }
+
+    $ok = ($state -is [hashtable]) -and ($state.Running -is [bool]) -and ($state.Managed -is [bool])
+    Write-TestResult $ok 'Memory Integrity: detection returns bool Running and Managed'
+    if (-not $ok) { $fails++ }
+    if ($ok) { Write-Host ("         Memory Integrity running: {0}, managed by policy/lock: {1}" -f $state.Running, $state.Managed) }
+
+    $tweak = $null
+    $threw = $false
+    try {
+        if (-not $Script:Sys) { $Script:Sys = Get-SystemProfile }
+        Initialize-Tweaks | Out-Null
+        $tweak = @($Script:Tweaks | Where-Object { $_.Title -eq 'Turn off Memory Integrity' }) | Select-Object -First 1
+    } catch { $threw = $true }
+    $ok = (-not $threw) -and ($null -ne $tweak)
+    Write-TestResult $ok 'Memory Integrity: tweak is in the tweak list'
+    if (-not $ok) { $fails++ }
+
+    $ok = ($null -ne $tweak) -and ($tweak.Cat -eq 'Gaming') -and ($tweak.Caution -eq $true) -and ($tweak.Reboot -eq $true) -and (-not $tweak.Rec) -and ($tweak.Action -is [scriptblock])
+    Write-TestResult $ok 'Memory Integrity: tweak is Gaming, Caution, needs restart, not recommended'
+    if (-not $ok) { $fails++ }
+
+    if ($null -ne $tweak -and $ok -and $state -is [hashtable]) {
+        $expected = [bool]($state.Running -and -not $state.Managed)
+        $ok = ([bool]$tweak.Show -eq $expected)
+        Write-TestResult $ok 'Memory Integrity: tweak only shown when it is running and not managed'
+        if (-not $ok) { $fails++ }
+    }
+
+    # -RoundTrip: nothing extra. The CI VM usually has no HVCI, so the tweak is
+    # hidden; when it is shown, Invoke-SelfTest's round trip already covers it.
+    return [int]$fails
+}
+
+# ============================================================
 # SELF-TEST (run by GitHub Actions on a real Windows machine)
 #   -SelfTest              : scan + preview every tweak, change nothing
 #   -SelfTest -RoundTrip   : also APPLY every tweak, UNDO it, and check
@@ -3059,6 +3130,11 @@ function Invoke-SelfTest {
             Move-Item -LiteralPath "$($Script:JournalFile).before-selftest" -Destination $Script:JournalFile -Force
         }
     }
+
+    # Tests that each feature brings with it (each returns its number of failures)
+    Write-Host ""
+    Write-Host "== Feature tests ==" -ForegroundColor White
+    $failures += [int](Test-MemoryIntegrityTweak)
 
     Write-Host ""
     if ($failures -eq 0) { Write-Host "SELF-TEST PASSED" -ForegroundColor Green; return 0 }
