@@ -3268,7 +3268,7 @@ function Invoke-StartupScanner {
 # ============================================================
 function Invoke-Cleanup {
     Section "Junk File Cleanup"
-    Show-SpaceReport -NoHeader
+    Show-SpaceReport -NoHeader -Seconds 12
     Write-Host "  Measuring junk files..." -ForegroundColor Gray
     $targets = @(
         [pscustomobject]@{ Name = 'Your temp files'; Paths = @($env:TEMP) }
@@ -5587,11 +5587,14 @@ function Test-WindowsOldExists {
 }
 
 # Adds up file sizes under the given folders, but stops after $Seconds.
-# Returns @{ Bytes; Capped } - Capped = $true means "at least this much".
+# Returns @{ Bytes; Capped; Unreadable } - Capped = $true means "at least this
+# much": the time ran out, or some folders couldn't be read (no permission),
+# so their files aren't counted. Unreadable = how many folders that was.
 function Get-FolderSizeCapped {
-    param([string[]]$Paths, [int]$Seconds = 10)
+    param([string[]]$Paths, [double]$Seconds = 10)
     $total  = [double]0
     $capped = $false
+    $unreadable = 0
     $sw     = [Diagnostics.Stopwatch]::StartNew()
     $stack  = New-Object 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
     foreach ($p in @($Paths)) {
@@ -5601,16 +5604,19 @@ function Get-FolderSizeCapped {
     while ($stack.Count -gt 0) {
         if ($sw.Elapsed.TotalSeconds -ge $Seconds) { $capped = $true; break }
         $dir = $stack.Pop()
-        try { foreach ($f in $dir.GetFiles()) { $total += [double]$f.Length } } catch {}
+        $readFailed = $false
+        try { foreach ($f in $dir.GetFiles()) { $total += [double]$f.Length } } catch { $readFailed = $true }
         try {
             foreach ($d in $dir.GetDirectories()) {
                 # Skip junctions/links so nothing is counted twice (or loops forever)
                 if (($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) { $stack.Push($d) }
             }
-        } catch {}
+        } catch { $readFailed = $true }
+        if ($readFailed) { $unreadable++ }
     }
     $sw.Stop()
-    return [pscustomobject]@{ Bytes = $total; Capped = $capped }
+    if ($unreadable -gt 0) { $capped = $true }
+    return [pscustomobject]@{ Bytes = $total; Capped = $capped; Unreadable = [int]$unreadable }
 }
 
 # Library folders listed in Steam's libraryfolders.vdf (pure function, unit-tested)
@@ -5657,9 +5663,11 @@ function New-SpaceItem {
 }
 
 # Read-only: measures the usual places disk space goes. Returns objects
-# { Name; Path; Bytes; Advice; Capped } (unsorted).
+# { Name; Path; Bytes; Advice; Capped } (unsorted). $Seconds is the time
+# budget for ALL folders together; a folder that gets no time left is still
+# returned, with Bytes 0, Capped $true and NotMeasured $true.
 function Get-SpaceReport {
-    param([int]$Seconds = 10)
+    param([int]$Seconds = 20)
     $items = New-Object System.Collections.Generic.List[object]
 
     $oneDriveRoots = @($env:OneDrive, $env:OneDriveConsumer, $env:OneDriveCommercial |
@@ -5681,7 +5689,9 @@ function Get-SpaceReport {
     $folders.Add(@{ Name = 'Epic Games'; Path = "$env:ProgramFiles\Epic Games"; User = $false; Advice = "Uninstall games you don't play from the launcher." })
     $folders.Add(@{ Name = 'Xbox / Game Pass games'; Path = "$env:SystemDrive\XboxGames"; User = $false; Advice = "Uninstall games you don't play from the launcher." })
 
+    # Only folders that exist share the time budget
     $seen = @{}
+    $toMeasure = New-Object System.Collections.Generic.List[object]
     foreach ($f in $folders) {
         $path = [string]$f.Path
         if (-not $path) { continue }
@@ -5690,7 +5700,16 @@ function Get-SpaceReport {
         $seen[$key] = $true
         $exists = $false
         try { $exists = [System.IO.Directory]::Exists($path) } catch {}
-        if (-not $exists) { continue }
+        if ($exists) { $toMeasure.Add($f) }
+    }
+
+    # One stopwatch for all folders: each gets a fair share of what's left
+    # (at least 1 second, but never more than the time remaining)
+    $budget = [double][Math]::Max(0, $Seconds)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    for ($i = 0; $i -lt $toMeasure.Count; $i++) {
+        $f = $toMeasure[$i]
+        $path = [string]$f.Path
         $advice = [string]$f.Advice
         if ($f.User) {
             foreach ($r in $oneDriveRoots) {
@@ -5700,9 +5719,18 @@ function Get-SpaceReport {
                 }
             }
         }
-        $size = Get-FolderSizeCapped @($path) $Seconds
+        $remaining = $budget - $sw.Elapsed.TotalSeconds
+        if ($remaining -lt 0.05) {
+            $item = New-SpaceItem $f.Name $path 0 $advice $true
+            $item | Add-Member -NotePropertyName NotMeasured -NotePropertyValue $true
+            $items.Add($item)
+            continue
+        }
+        $share = [Math]::Min($remaining, [Math]::Max([double]1, $remaining / ($toMeasure.Count - $i)))
+        $size = Get-FolderSizeCapped @($path) $share
         $items.Add((New-SpaceItem $f.Name $path $size.Bytes $advice $size.Capped))
     }
+    $sw.Stop()
 
     # Hidden system files
     $sysFiles = @(
@@ -5741,18 +5769,24 @@ function Get-SpaceReport {
 }
 
 function Show-SpaceReport {
-    param([int]$Seconds = 10, [switch]$NoHeader)
+    param([int]$Seconds = 20, [switch]$NoHeader)
     if ($Script:NonInteractive -and $Seconds -gt 3) { $Seconds = 3 }
     if ($NoHeader) { Write-Host ""; Pink "  Where did my disk space go?" }
     else { Section "Where did my disk space go?" }
     if ($Script:Sys -and $Script:Sys.DiskSizeGB) {
         Write-Host ("  Windows drive ({0}): {1} GB free of {2} GB" -f $env:SystemDrive, $Script:Sys.DiskFreeGB, $Script:Sys.DiskSizeGB) -ForegroundColor Gray
     }
-    Write-Host "  Measuring... (up to $Seconds seconds per folder)" -ForegroundColor Gray
-    $items = @()
-    try { $items = @(Get-SpaceReport -Seconds $Seconds | Where-Object { $_.Bytes -ge 100MB } | Sort-Object Bytes -Descending) }
+    Write-Host "  Measuring... (up to $Seconds seconds)" -ForegroundColor Gray
+    $all = @()
+    try { $all = @(Get-SpaceReport -Seconds $Seconds) }
     catch { Warn "Couldn't measure disk space: $($_.Exception.Message)"; return }
-    if ($items.Count -eq 0) { Info "Nothing big found."; return }
+    $items = @($all | Where-Object { $_.Bytes -ge 100MB } | Sort-Object Bytes -Descending)
+    $notMeasured = @($all | Where-Object { $_.PSObject.Properties['NotMeasured'] -and $_.NotMeasured })
+    if ($items.Count -eq 0) {
+        Info "Nothing big found."
+        if ($notMeasured.Count -gt 0) { Info "Not measured (ran out of time): $(($notMeasured | ForEach-Object { $_.Name }) -join ', ')" }
+        return
+    }
     Write-Host ""
     foreach ($i in $items) {
         $size = Format-Size $i.Bytes
@@ -5761,6 +5795,10 @@ function Show-SpaceReport {
         if ($i.Advice) { Write-Host "      $($i.Advice)" -ForegroundColor DarkGray }
     }
     Write-Host ""
+    if ($notMeasured.Count -gt 0) { Info "Not measured (ran out of time): $(($notMeasured | ForEach-Object { $_.Name }) -join ', ')" }
+    if (@($items | Where-Object { $_.Capped }).Count -gt 0) {
+        Info "'more than' = the time ran out or some folders couldn't be read, so the real size is bigger."
+    }
     Info "Program sizes are what each installer reports; games can show up both as a program and in their game library."
     if (Test-WindowsOldExists) { Info "Lerxna can remove Windows.old for you: main menu option 9 (PC check-up) > 3." }
 }
@@ -5795,7 +5833,12 @@ function Invoke-RemoveWindowsOld {
         Invoke-Step "Remove Windows.old with Disk Cleanup (you can no longer go back to your previous Windows version)" {
             Start-Process "$env:SystemRoot\System32\cleanmgr.exe" '/sagerun:42' -Wait -ErrorAction Stop
         }
-        if ($Script:Preview) { Save-PreviewReport; return }
+        if ($Script:Preview) {
+            # Remove-Reg would say "not set" here, since Preview didn't really set it
+            Add-PreviewLine 'would delete' "$(Get-RegLabel $handler 'StateFlags0042')   (the Disk Cleanup setting used for this run)"
+            Save-PreviewReport
+            return
+        }
         if (Test-WindowsOldExists) {
             Warn "Disk Cleanup finished, but Windows.old is still there (some files are removed after a restart)."
         } else {
@@ -5806,6 +5849,10 @@ function Invoke-RemoveWindowsOld {
         Warn "Removing Windows.old failed: $($_.Exception.Message)"
         $Script:Failed.Add('Remove Windows.old')
     } finally {
+        # Clear the one-run Disk Cleanup setting again (also when Disk Cleanup failed), in the
+        # same undo record: Undo then has nothing left to do for it, and the "Did Windows undo
+        # my tweaks?" check sees it as still applied instead of reporting a false change.
+        if (-not $Script:Preview) { try { Remove-Reg $handler 'StateFlags0042' } catch {} }
         $Script:CurrentRecord = $null
     }
 }
@@ -5825,9 +5872,15 @@ function Test-SpaceReport {
         $ok = ($r.Capped -eq $false) -and ([double]$r.Bytes -eq 0)
         Write-TestResult $ok "Space report: a missing folder measures 0 bytes"
         if (-not $ok) { $fails++ }
+        # Folders that can't be read must make the size "more than" (not silently too low)
+        $svi = "$env:SystemDrive\System Volume Information"
+        $r = Get-FolderSizeCapped @($svi) 3
+        $ok = ($r.Unreadable -is [int]) -and (($r.Unreadable -eq 0) -or ($r.Capped -eq $true))
+        Write-TestResult $ok "Space report: unreadable folders counted ($($r.Unreadable) in System Volume Information) and mark the size as 'more than'"
+        if (-not $ok) { $fails++ }
     } catch { Write-TestResult $false "Space report: folder measuring threw: $($_.Exception.Message)"; $fails++ }
 
-    # Whole report with a 3-second cap per folder
+    # Whole report with a 3-second TOTAL budget
     try {
         $sw = [Diagnostics.Stopwatch]::StartNew()
         $report = @(Get-SpaceReport -Seconds 3)
@@ -5836,7 +5889,22 @@ function Test-SpaceReport {
         $ok = ($report.Count -ge 1) -and ($bad.Count -eq 0)
         Write-TestResult $ok ("Space report: {0} item(s) with numeric sizes in {1:N1} s" -f $report.Count, $sw.Elapsed.TotalSeconds)
         if (-not $ok) { $fails++ }
+        $ok = $sw.Elapsed.TotalSeconds -lt 6
+        Write-TestResult $ok ("Space report: a 3-second budget finished in {0:N1} s (must be under 6 s)" -f $sw.Elapsed.TotalSeconds)
+        if (-not $ok) { $fails++ }
+        $skipped = @($report | Where-Object { $_.PSObject.Properties['NotMeasured'] -and $_.NotMeasured })
+        $ok = (@($skipped | Where-Object { $_.Bytes -ne 0 -or $_.Capped -ne $true })).Count -eq 0
+        Write-TestResult $ok "Space report: $($skipped.Count) folder(s) out of time are shown as not measured (0 bytes, 'more than')"
+        if (-not $ok) { $fails++ }
     } catch { Write-TestResult $false "Space report threw: $($_.Exception.Message)"; $fails++ }
+
+    # Remove Windows.old must clear its one-run Disk Cleanup setting again
+    try {
+        $def = [string](Get-Command Invoke-RemoveWindowsOld -CommandType Function -ErrorAction Stop).Definition
+        $ok = $def -match 'Remove-Reg\s+\$handler\s+''StateFlags0042'''
+        Write-TestResult $ok "Remove Windows.old: clears StateFlags0042 again with Remove-Reg (no false 'Windows undid it' report)"
+        if (-not $ok) { $fails++ }
+    } catch { Write-TestResult $false "Remove Windows.old source check threw: $($_.Exception.Message)"; $fails++ }
 
     # Steam libraryfolders.vdf parsing
     try {
