@@ -1112,15 +1112,37 @@ function Get-FolderSize {
 }
 
 # True if $Path is our data folder ($Script:DataDir) or one of its parent
-# folders, so cleanup never deletes the Undo journal, backups or the log
+# folders, or one of our own data files (Undo journal, startup backup, log,
+# performance snapshots, self-test journal copies), so cleanup never deletes
+# them - even when the data folder had to fall back to TEMP itself
 function Test-IsProtectedPath {
     param([string]$Path)
-    if (-not $Path -or -not $Script:DataDir) { return $false }
+    if (-not $Path) { return $false }
     $p = $Path.TrimEnd('\', '/')
+    if (-not $p) { return $false }
+    $cmp = [System.StringComparison]::OrdinalIgnoreCase
+
+    # Our own data files, by full path (not "everything in the data folder")
+    $files = @($Script:JournalFile, $Script:BackupFile, $Script:LogFile)
+    if (Get-Command Get-PerfSnapshotFile -ErrorAction SilentlyContinue) {
+        try { $files += [string](Get-PerfSnapshotFile) } catch {}
+    }
+    foreach ($f in $files) {
+        if (-not $f) { continue }
+        $ft = ([string]$f).TrimEnd('\', '/')
+        if ($ft -and [string]::Equals($p, $ft, $cmp)) { return $true }
+    }
+    # Copies of the journal the self-test sets aside (tweaks_backup.json.before-selftest)
+    if ($Script:JournalFile) {
+        $j = ([string]$Script:JournalFile).TrimEnd('\', '/')
+        if ($j -and $p.StartsWith($j + '.', $cmp)) { return $true }
+    }
+
+    if (-not $Script:DataDir) { return $false }
     $d = ([string]$Script:DataDir).TrimEnd('\', '/')
-    if (-not $p -or -not $d) { return $false }
-    if ([string]::Equals($p, $d, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
-    return $d.StartsWith($p + '\', [System.StringComparison]::OrdinalIgnoreCase)
+    if (-not $d) { return $false }
+    if ([string]::Equals($p, $d, $cmp)) { return $true }
+    return $d.StartsWith($p + '\', $cmp)
 }
 
 function Clear-Folder {
@@ -3585,6 +3607,18 @@ function Test-SmallFixes {
         $fail += & $check ((Test-IsProtectedPath '') -eq $false) 'Small fixes: empty path is not protected'
     } catch {
         $fail += & $check $false "Small fixes: protected-path checks crashed: $($_.Exception.Message)"
+    }
+
+    # --- our own data files are protected even if the data folder is TEMP itself ---
+    try {
+        $fail += & $check ((Test-IsProtectedPath ([string]$Script:JournalFile)) -eq $true) 'Small fixes: undo journal file is protected from cleanup'
+        $fail += & $check ((Test-IsProtectedPath ([string]$Script:BackupFile)) -eq $true) 'Small fixes: startup backup file is protected from cleanup'
+        $fail += & $check ((Test-IsProtectedPath "$($Script:JournalFile).before-selftest") -eq $true) 'Small fixes: self-test copy of the journal is protected from cleanup'
+        $fail += & $check ((Test-IsProtectedPath (Join-Path $env:TEMP 'x.tmp')) -eq $false) 'Small fixes: an ordinary temp file is not protected'
+        $st = (Get-Command Invoke-SelfTest -ErrorAction Stop).ScriptBlock.ToString()
+        $fail += & $check (($st -match 'finally') -and ($st -match 'before-selftest')) 'Small fixes: self-test puts the real journal back in finally'
+    } catch {
+        $fail += & $check $false "Small fixes: data-file protection checks crashed: $($_.Exception.Message)"
     }
 
     # --- the fixed functions no longer contain the old behaviour ---
@@ -6290,81 +6324,103 @@ function Invoke-SelfTest {
         }
     }
     if ($RoundTrip -and $journalAside) {
-        # Count only what happens during this apply loop
-        $Script:Failed.Clear()
-        $Script:Skipped.Clear()
-        $Script:ChangeErrors = 0
-        foreach ($t in @($visible | Where-Object { -not $_.Interactive -and -not $_.NoRoundTrip })) {
-            Invoke-Tweak $t
-        }
-        # Tweaks that threw, and engine writes Windows refused, used to be invisible here
-        $failures += & $step 'No tweak failed to apply' {
-            if ($Script:Failed.Count) { throw ($Script:Failed -join ', ') }
-        }
-        $failures += & $step 'No setting was blocked' {
-            if ($Script:ChangeErrors -gt 0) {
-                # The engine logs every blocked write as "... FAILED ..."; show them here too
-                foreach ($line in @(Get-Content -LiteralPath $Script:LogFile -ErrorAction SilentlyContinue | Where-Object { $_ -match ' FAILED ' })) {
-                    Write-Host "         $line" -ForegroundColor Yellow
-                }
-                throw "$($Script:ChangeErrors) setting(s) could not be changed - see the log: $Script:LogFile"
+        # Everything from here to the move-back is in try/finally, so an error in the
+        # apply/undo/verify steps can never leave the real journal set aside
+        try {
+            # Count only what happens during this apply loop
+            $Script:Failed.Clear()
+            $Script:Skipped.Clear()
+            $Script:ChangeErrors = 0
+            foreach ($t in @($visible | Where-Object { -not $_.Interactive -and -not $_.NoRoundTrip })) {
+                Invoke-Tweak $t
             }
-        }
-        # "Not available on this PC" is fine (e.g. a power plan this edition hides) - just report it
-        if ($Script:Skipped.Count) {
-            Write-Host "         skipped as not available on this machine: $($Script:Skipped -join ', ')" -ForegroundColor DarkGray
-        }
-        $journal = @(Get-TweakJournal)
-        $changeCount = (@($journal | ForEach-Object { @($_.Changes | Where-Object { $_ }) }) | Measure-Object).Count
-        Write-Host "         $($journal.Count) tweaks recorded $changeCount change(s)"
-        $failures += & $step 'Tweaks recorded changes' { if ($changeCount -lt 20) { throw "only $changeCount changes were recorded" } }
-
-        # Undo everything, newest first
-        $undoFails = 0
-        $list = @($journal); [array]::Reverse($list)
-        foreach ($r in $list) { $undoFails += Undo-TweakRecord $r }
-        $failures += & $step 'Undo ran without errors' { if ($undoFails) { throw "$undoFails change(s) failed to undo" } }
-        $failures += & $step 'Undo journal emptied' { if (@(Get-TweakJournal).Count) { throw 'journal still has records' } }
-
-        # Every setting must be back to its ORIGINAL value. When two tweaks touched
-        # the same setting (e.g. High Performance then Ultimate Performance), only
-        # the first change holds the original, so check that one.
-        $bad = 0
-        $seen = @{}
-        foreach ($r in $journal) {
-            foreach ($c in @($r.Changes | Where-Object { $_ })) {
-                if ($seen.ContainsKey($c.Id)) { continue }
-                $seen[$c.Id] = $true
-                if (-not (Test-ChangeRestored $c)) {
-                    $bad++
-                    Write-TestResult $false "Not restored after undo [$($r.Title)]: $(Get-ChangeDescription $c)"
+            # Tweaks that threw, and engine writes Windows refused, used to be invisible here
+            $failures += & $step 'No tweak failed to apply' {
+                if ($Script:Failed.Count) { throw ($Script:Failed -join ', ') }
+            }
+            $failures += & $step 'No setting was blocked' {
+                if ($Script:ChangeErrors -gt 0) {
+                    # The engine logs every blocked write as "... FAILED ..."; show them here too
+                    foreach ($line in @(Get-Content -LiteralPath $Script:LogFile -ErrorAction SilentlyContinue | Where-Object { $_ -match ' FAILED ' })) {
+                        Write-Host "         $line" -ForegroundColor Yellow
+                    }
+                    throw "$($Script:ChangeErrors) setting(s) could not be changed - see the log: $Script:LogFile"
                 }
             }
-        }
-        if ($bad -eq 0) { Write-TestResult $true "All $changeCount change(s) are back to their original values" }
-        $failures += $bad
-
-        # Startup manager round trip on a harmless test entry
-        $failures += & $step 'Startup item turn off / on' {
-            $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-            $approved = "$($Script:ApprovedHKCU)\Run"
-            Write-RegData $run 'LerxnaSelfTest' "`"$env:windir\System32\notepad.exe`"" 'String'
-            try {
-                $item = @(Get-StartupItems | Where-Object { $_.Type -eq 'Run' -and $_.ValueName -eq 'LerxnaSelfTest' }) | Select-Object -First 1
-                if (-not $item) { throw 'test entry not found by the scanner' }
-                if (-not $item.Enabled) { throw 'test entry should start enabled' }
-                if (-not (Disable-StartupItem $item)) { throw 'could not turn it off' }
-                if (Get-ApprovedEnabled $approved 'LerxnaSelfTest') { throw 'still enabled after turning off' }
-                if (-not (Enable-StartupItem $item)) { throw 'could not turn it back on' }
-                if (-not (Get-ApprovedEnabled $approved 'LerxnaSelfTest')) { throw 'still disabled after turning on' }
-            } finally {
-                Remove-RegData $run 'LerxnaSelfTest'
-                Remove-RegData $approved 'LerxnaSelfTest'
+            # "Not available on this PC" is fine (e.g. a power plan this edition hides) - just report it
+            if ($Script:Skipped.Count) {
+                Write-Host "         skipped as not available on this machine: $($Script:Skipped -join ', ')" -ForegroundColor DarkGray
             }
-        }
+            $journal = @(Get-TweakJournal)
+            $changeCount = (@($journal | ForEach-Object { @($_.Changes | Where-Object { $_ }) }) | Measure-Object).Count
+            Write-Host "         $($journal.Count) tweaks recorded $changeCount change(s)"
+            $failures += & $step 'Tweaks recorded changes' { if ($changeCount -lt 20) { throw "only $changeCount changes were recorded" } }
 
-        if (Test-Path -LiteralPath "$($Script:JournalFile).before-selftest") {
-            Move-Item -LiteralPath "$($Script:JournalFile).before-selftest" -Destination $Script:JournalFile -Force
+            # Undo everything, newest first
+            $undoFails = 0
+            $list = @($journal); [array]::Reverse($list)
+            foreach ($r in $list) { $undoFails += Undo-TweakRecord $r }
+            $failures += & $step 'Undo ran without errors' { if ($undoFails) { throw "$undoFails change(s) failed to undo" } }
+            $failures += & $step 'Undo journal emptied' { if (@(Get-TweakJournal).Count) { throw 'journal still has records' } }
+
+            # Every setting must be back to its ORIGINAL value. When two tweaks touched
+            # the same setting (e.g. High Performance then Ultimate Performance), only
+            # the first change holds the original, so check that one.
+            $bad = 0
+            $seen = @{}
+            foreach ($r in $journal) {
+                foreach ($c in @($r.Changes | Where-Object { $_ })) {
+                    if ($seen.ContainsKey($c.Id)) { continue }
+                    $seen[$c.Id] = $true
+                    if (-not (Test-ChangeRestored $c)) {
+                        $bad++
+                        Write-TestResult $false "Not restored after undo [$($r.Title)]: $(Get-ChangeDescription $c)"
+                    }
+                }
+            }
+            if ($bad -eq 0) { Write-TestResult $true "All $changeCount change(s) are back to their original values" }
+            $failures += $bad
+
+            # Startup manager round trip on a harmless test entry
+            $failures += & $step 'Startup item turn off / on' {
+                $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+                $approved = "$($Script:ApprovedHKCU)\Run"
+                Write-RegData $run 'LerxnaSelfTest' "`"$env:windir\System32\notepad.exe`"" 'String'
+                try {
+                    $item = @(Get-StartupItems | Where-Object { $_.Type -eq 'Run' -and $_.ValueName -eq 'LerxnaSelfTest' }) | Select-Object -First 1
+                    if (-not $item) { throw 'test entry not found by the scanner' }
+                    if (-not $item.Enabled) { throw 'test entry should start enabled' }
+                    if (-not (Disable-StartupItem $item)) { throw 'could not turn it off' }
+                    if (Get-ApprovedEnabled $approved 'LerxnaSelfTest') { throw 'still enabled after turning off' }
+                    if (-not (Enable-StartupItem $item)) { throw 'could not turn it back on' }
+                    if (-not (Get-ApprovedEnabled $approved 'LerxnaSelfTest')) { throw 'still disabled after turning on' }
+                } finally {
+                    Remove-RegData $run 'LerxnaSelfTest'
+                    Remove-RegData $approved 'LerxnaSelfTest'
+                }
+            }
+
+            if (Test-Path -LiteralPath "$($Script:JournalFile).before-selftest") {
+                Move-Item -LiteralPath "$($Script:JournalFile).before-selftest" -Destination $Script:JournalFile -Force
+            }
+        } finally {
+            # Only reached with the aside file still there if something above threw:
+            # undo what this test left in the test journal, then put the real one back
+            $aside = "$($Script:JournalFile).before-selftest"
+            if (Test-Path -LiteralPath $aside) {
+                $left = @()
+                try { $left = @(Get-TweakJournal) } catch { $left = @() }
+                [array]::Reverse($left)
+                foreach ($r in $left) {
+                    try { Undo-TweakRecord $r | Out-Null }
+                    catch { Write-Log "Self-test cleanup: undo of $($r.Title) failed: $($_.Exception.Message)" }
+                }
+                try { Move-Item -LiteralPath $aside -Destination $Script:JournalFile -Force -ErrorAction Stop }
+                catch {
+                    Write-TestResult $false "Round trip: couldn't put the undo journal back from $aside ($($_.Exception.Message))"
+                    $failures++
+                }
+            }
         }
     }
 
