@@ -1094,23 +1094,31 @@ function Get-FolderSize {
     return [double]$total
 }
 
+# Our own data files, by full path (not "everything in the data folder")
+function Get-ProtectedDataFiles {
+    $list = @($Script:JournalFile, $Script:BackupFile, $Script:LogFile)
+    if (Get-Command Get-PerfSnapshotFile -ErrorAction SilentlyContinue) {
+        try { $list += [string](Get-PerfSnapshotFile) } catch {}
+    }
+    return $list
+}
+
 # True if $Path is our data folder ($Script:DataDir) or one of its parent
 # folders, or one of our own data files (Undo journal, startup backup, log,
 # performance snapshots, self-test journal copies), so cleanup never deletes
-# them - even when the data folder had to fall back to TEMP itself
+# them - even when the data folder had to fall back to TEMP itself.
+# -Files: the list from Get-ProtectedDataFiles, so Clear-Folder reads it once per run
+# instead of once per item (left out, it is read fresh here)
 function Test-IsProtectedPath {
-    param([string]$Path)
+    param([string]$Path, $Files = $null)
     if (-not $Path) { return $false }
     $p = $Path.TrimEnd('\', '/')
     if (-not $p) { return $false }
     $cmp = [System.StringComparison]::OrdinalIgnoreCase
 
-    # Our own data files, by full path (not "everything in the data folder")
-    $files = @($Script:JournalFile, $Script:BackupFile, $Script:LogFile)
-    if (Get-Command Get-PerfSnapshotFile -ErrorAction SilentlyContinue) {
-        try { $files += [string](Get-PerfSnapshotFile) } catch {}
-    }
-    foreach ($f in $files) {
+    $dataFiles = $Files
+    if ($null -eq $dataFiles) { $dataFiles = @(Get-ProtectedDataFiles) }
+    foreach ($f in @($dataFiles)) {
         if (-not $f) { continue }
         $ft = ([string]$f).TrimEnd('\', '/')
         if ($ft -and [string]::Equals($p, $ft, $cmp)) { return $true }
@@ -1130,10 +1138,12 @@ function Test-IsProtectedPath {
 
 function Clear-Folder {
     param([string[]]$Paths)
+    # Read fresh on every call (never cached between runs), so it always matches the current data files
+    $protected = @(Get-ProtectedDataFiles)
     foreach ($p in $Paths) {
         if ($p -and (Test-Path -LiteralPath $p)) {
             Get-ChildItem -LiteralPath $p -Force -ErrorAction SilentlyContinue | ForEach-Object {
-                if (-not (Test-IsProtectedPath $_.FullName)) {
+                if (-not (Test-IsProtectedPath $_.FullName -Files $protected)) {
                     Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
                 }
             }
@@ -1319,6 +1329,8 @@ function Get-HealthChecks {
     # so the matching checks below skip their own WARN for them.
     $repair = $null
     try { $repair = Get-RepairState } catch { Write-Log "HEALTH repair state failed: $($_.Exception.Message)" }
+    # Set by the antivirus check below; tells the repair WARN whether Defender still runs
+    $defenderActive = $false
 
     # ---- Disk health (SMART) ----
     try {
@@ -1418,7 +1430,6 @@ function Get-HealthChecks {
         $avOn = New-Object System.Collections.Generic.List[string]
         $avGotData = $false
         $mpOk = $false
-        $defenderActive = $false
         $defenderAge = -1
         if (Get-Command Get-MpComputerStatus -ErrorAction SilentlyContinue) {
             try {
@@ -1453,6 +1464,7 @@ function Get-HealthChecks {
             & $add 'OK' "Antivirus: $($avOn -join ', ') $verb on"
         } elseif ($repair -and $repair.Defender) {
             # A policy turned Defender off: the repair WARN at the end covers it
+            # (when Defender still runs, the OK line above shows and that WARN says "on, but")
             # (turning it on in Windows Security can't work while the policy is set)
         } elseif ($avGotData) {
             & $add 'WARN' 'No antivirus protection is turned on - turn on Microsoft Defender in Windows Security > Virus & threat protection'
@@ -1636,7 +1648,7 @@ function Get-HealthChecks {
 
     # ---- Damage left by other optimizer / debloat tools (fixable in option 2) ----
     # Only with the state read above, so a UAC/Defender problem is never reported twice
-    try { if ($repair) { foreach ($r in @(Get-RepairHealthChecks -State $repair)) { if ($r) { $results.Add($r) } } } }
+    try { if ($repair) { foreach ($r in @(Get-RepairHealthChecks -State $repair -DefenderActive $defenderActive)) { if ($r) { $results.Add($r) } } } }
     catch { Write-Log "HEALTH repair check failed: $($_.Exception.Message)" }
 
     return $results
@@ -2021,7 +2033,7 @@ function Initialize-Tweaks {
 
         @{ Cat = 'Fix problems found on your PC'; Title = 'Turn Microsoft Defender back on'; Rec = $true; Show = [bool]$repair.Defender; NoRoundTrip = $true
            Q = 'Turn Microsoft Defender (antivirus) back on?'
-           Note = "Something turned off Microsoft Defender and no other antivirus is running.`nDefender may need a restart to turn back on. If Tamper Protection blocks the change, turn it on in Windows Security.$(Format-RepairFound $repair.DefenderPolicies)"
+           Note = "A policy turns off all or part of Microsoft Defender, and no other antivirus is running.`nDefender may need a restart to turn back on. If Tamper Protection blocks the change, turn it on in Windows Security.$(Format-RepairFound $repair.DefenderPolicies)"
            Action = { Invoke-RepairDefender } }
 
         @{ Cat = 'Fix problems found on your PC'; Title = 'Turn User Account Control back on'; Rec = $true; Reboot = $true; Show = [bool]$repair.UAC
@@ -3206,6 +3218,8 @@ function Show-HeavyApps {
         }
     }
     Write-Host ""
+    # No one to answer in NonInteractive mode: just show the list
+    if ($Script:NonInteractive) { return }
     $txt = Read-Host "  Type numbers to close now (e.g. 1,3), or just press Enter to skip"
     $sel = @(Parse-Selection $txt $groups.Count)
     if ($sel.Count -eq 0) { return }
@@ -3450,7 +3464,7 @@ function Invoke-UndoMenu {
             $valid += 'A'
         }
         if ($sensorsOff) {
-            Write-Host "   [L] Turn sensors back on (auto-rotate, auto-brightness) - an older Lerxna version turned them off"
+            Write-Host "   [L] Turn sensors back on (auto-rotate, auto-brightness) - an older Lerxna version or another tool may have turned them off"
             $valid += 'L'
         }
         Write-Host "   [R] Open System Restore (roll everything back to a restore point)"
@@ -3650,6 +3664,9 @@ function Test-SmallFixes {
         $fail += & $check ((Test-IsProtectedPath ([string]$Script:JournalFile)) -eq $true) 'Small fixes: undo journal file is protected from cleanup'
         $fail += & $check ((Test-IsProtectedPath ([string]$Script:BackupFile)) -eq $true) 'Small fixes: startup backup file is protected from cleanup'
         $fail += & $check ((Test-IsProtectedPath "$($Script:JournalFile).before-selftest") -eq $true) 'Small fixes: self-test copy of the journal is protected from cleanup'
+        # Clear-Folder passes the list it read once; that must protect the same files
+        $pre = @(Get-ProtectedDataFiles)
+        $fail += & $check (((Test-IsProtectedPath ([string]$Script:JournalFile) -Files $pre) -eq $true) -and ((Test-IsProtectedPath (Join-Path $env:TEMP 'x.tmp') -Files $pre) -eq $false)) 'Small fixes: the list Clear-Folder reads once protects the journal and nothing else'
         $fail += & $check ((Test-IsProtectedPath (Join-Path $env:TEMP 'x.tmp')) -eq $false) 'Small fixes: an ordinary temp file is not protected'
         $st = (Get-Command Invoke-SelfTest -ErrorAction Stop).ScriptBlock.ToString()
         $fail += & $check (($st -match 'finally') -and ($st -match 'before-selftest')) 'Small fixes: self-test puts the real journal back in finally'
@@ -4170,13 +4187,20 @@ function Test-HealthChecks {
         if ($bad.Count) { $fails++ }
 
         # The repair checks and the normal checks must not both report the same problem
-        $uacHits = @($results | Where-Object { $_ -and ([string]$_.Text) -match 'User Account Control|UAC' })
+        # Only WARNs, and UAC as a whole word: an OK line or "USB Audio (UAC2)" is not a UAC warning
+        $uacHits = @($results | Where-Object { $_ -and [string]$_.Status -eq 'WARN' -and ([string]$_.Text) -match '\bUAC\b|User Account Control' })
         Write-TestResult ($uacHits.Count -le 1) "UAC is reported at most once ($($uacHits.Count) result(s))"
         if ($uacHits.Count -gt 1) { $fails++ }
         # Only WARNs count: an OK "Antivirus: ... is on" line is not a duplicate warning
         $avHits = @($results | Where-Object { $_ -and [string]$_.Status -eq 'WARN' -and ([string]$_.Text) -match 'antivirus|Defender is turned off' })
         Write-TestResult ($avHits.Count -le 1) "Missing antivirus is warned about at most once ($($avHits.Count) warning(s))"
         if ($avHits.Count -gt 1) { $fails++ }
+        # An OK "Antivirus: Microsoft Defender is on" line and a "Defender is turned off" WARN contradict each other
+        $defOn  = @($results | Where-Object { $_ -and [string]$_.Status -eq 'OK' -and ([string]$_.Text) -match 'Microsoft Defender.* (is|are) on' })
+        $defOff = @($results | Where-Object { $_ -and ([string]$_.Text) -match 'Defender is turned off' })
+        $ok = -not ($defOn.Count -gt 0 -and $defOff.Count -gt 0)
+        Write-TestResult $ok 'Defender is never reported as both on and turned off'
+        if (-not $ok) { $fails++ }
     }
 
     # The repair check (Get-RepairOtherAV) and the health check share one productState decoder
@@ -4612,12 +4636,15 @@ function Get-CrashReport {
     $wheaFatal = 0; $wheaCorrected = 0
     foreach ($e in @(Get-CrashEvents @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WHEA-Logger'; StartTime = $since })) {
         # Classify by severity (works in every Windows language): 1 Critical / 2 Error = fatal,
-        # 3 Warning = corrected. If the level is missing, ids 1 and 18 are the fatal ones.
+        # 3 Warning = corrected, 4 Information (and above) = not an error, skipped.
+        # If the level is missing, ids 1 and 18 are the fatal ones and the rest corrected.
         $lvl = 0
         try { if ($null -ne $e.Level) { $lvl = [int]$e.Level } } catch { $lvl = 0 }
         if ($lvl -ge 1 -and $lvl -le 2) { $wheaFatal++ }
-        elseif ($lvl -eq 0 -and ($e.Id -eq 1 -or $e.Id -eq 18)) { $wheaFatal++ }
-        else { $wheaCorrected++ }
+        elseif ($lvl -eq 3) { $wheaCorrected++ }
+        elseif ($lvl -eq 0) {
+            if ($e.Id -eq 1 -or $e.Id -eq 18) { $wheaFatal++ } else { $wheaCorrected++ }
+        }
     }
 
     # ---- App crashes and freezes ----
@@ -6408,14 +6435,23 @@ function Invoke-RepairServices {
 
 # ---------------- for the PC report ----------------
 # One WARN per problem the repair tweaks can fix. The caller adds them to the health list.
+# -DefenderActive: Defender still runs (read by the caller's antivirus check), so a
+# Defender policy only turns off part of it (or Tamper Protection ignores it)
 function Get-RepairHealthChecks {
-    param($State = $null)
+    param($State = $null, [bool]$DefenderActive = $false)
     $results = New-Object System.Collections.Generic.List[object]
     try {
         if (-not $State) { $State = Get-RepairState }
         $hint = '(option 2 > Fix problems can fix this)'
         if ($State.WindowsUpdate) { $results.Add([pscustomobject]@{ Status = 'WARN'; Text = "Windows Update is turned off $hint" }) }
-        if ($State.Defender)      { $results.Add([pscustomobject]@{ Status = 'WARN'; Text = "Microsoft Defender is turned off and no other antivirus is running $hint" }) }
+        if ($State.Defender) {
+            if ($DefenderActive) {
+                $found = @($State.DefenderPolicies | Where-Object { $_ }) -join '; '
+                $results.Add([pscustomobject]@{ Status = 'WARN'; Text = "Microsoft Defender is on, but a policy turns off part of it (Found: $found) $hint" })
+            } else {
+                $results.Add([pscustomobject]@{ Status = 'WARN'; Text = "Microsoft Defender is turned off and no other antivirus is running $hint" })
+            }
+        }
         if ($State.UAC) {
             # UAC itself off (EnableLUA = 0), or only "never ask" for admins (ConsentPromptBehaviorAdmin = 0)
             if ((@($State.UACDetails) -join ' ') -match 'EnableLUA') {
@@ -6468,6 +6504,28 @@ function Test-RepairCategory {
         if (-not $ok) { $fails++ }
     } catch {
         Write-TestResult $false "Repair: Get-RepairHealthChecks threw: $($_.Exception.Message)"
+        $fails++
+    }
+
+    # Made-up state: a Defender policy is set but Defender still runs (Tamper Protection,
+    # or only part of it is off). The report then shows "Antivirus: Microsoft Defender is on",
+    # so the repair WARN must not also say "Defender is turned off"
+    try {
+        $fake = @{
+            Managed = $false; WindowsUpdate = $false; WUDetails = @()
+            Defender = $true; DefenderPolicies = @('DisableIOAVProtection = 1'); OtherAV = @()
+            UAC = $false; UACDetails = @(); Services = $false; DisabledServices = @(); DisabledServiceNames = @()
+        }
+        $report = @([pscustomobject]@{ Status = 'OK'; Text = 'Antivirus: Microsoft Defender is on' }) + @(Get-RepairHealthChecks -State $fake -DefenderActive $true)
+        $onLines  = @($report | Where-Object { $_.Status -eq 'OK' -and [string]$_.Text -match 'Defender.* on\b' })
+        $offLines = @($report | Where-Object { [string]$_.Text -match 'Defender is turned off' })
+        $partLine = @($report | Where-Object { $_.Status -eq 'WARN' -and [string]$_.Text -match 'Defender is on, but' })
+        $offOnly  = @(Get-RepairHealthChecks -State $fake -DefenderActive $false | Where-Object { [string]$_.Text -match 'Defender is turned off' })
+        $ok = ($onLines.Count -eq 1 -and $offLines.Count -eq 0 -and $partLine.Count -eq 1 -and $offOnly.Count -eq 1)
+        Write-TestResult $ok 'Repair: a running Defender is never also reported as turned off'
+        if (-not $ok) { $fails++ }
+    } catch {
+        Write-TestResult $false "Repair: Defender on/off wording check threw: $($_.Exception.Message)"
         $fails++
     }
 
@@ -10266,14 +10324,17 @@ function Invoke-SelfTest {
     }
 
     $journalAside = $true
+    $hadJournal   = $false
+    $moved        = $false
     if ($RoundTrip) {
         Write-Host ""
         Write-Host "== Round trip: apply every tweak, undo it, verify ==" -ForegroundColor White
         # Start with an empty journal so only this test's changes are in it.
         # If the real journal can't be moved aside, skip: the round trip would
         # undo the user's real changes and empty their journal.
-        if (Test-Path -LiteralPath $Script:JournalFile) {
-            try { Move-Item -LiteralPath $Script:JournalFile -Destination "$($Script:JournalFile).before-selftest" -Force -ErrorAction Stop }
+        $hadJournal = Test-Path -LiteralPath $Script:JournalFile
+        if ($hadJournal) {
+            try { Move-Item -LiteralPath $Script:JournalFile -Destination "$($Script:JournalFile).before-selftest" -Force -ErrorAction Stop; $moved = $true }
             catch {
                 $journalAside = $false
                 Write-TestResult $false "Round trip: skipped: couldn't move the undo journal aside ($($_.Exception.Message))"
@@ -10357,15 +10418,12 @@ function Invoke-SelfTest {
                     Remove-RegData $approved 'LerxnaSelfTest'
                 }
             }
-
-            if (Test-Path -LiteralPath "$($Script:JournalFile).before-selftest") {
-                Move-Item -LiteralPath "$($Script:JournalFile).before-selftest" -Destination $Script:JournalFile -Force
-            }
         } finally {
-            # Only reached with the aside file still there if something above threw:
-            # undo what this test left in the test journal, then put the real one back
+            # Only touch the journal if the real one is safely aside (or there never was one,
+            # e.g. a fresh CI machine): undo what this test left in the test journal (nothing
+            # after a clean run), then put the real one back or delete the empty test journal
             $aside = "$($Script:JournalFile).before-selftest"
-            if (Test-Path -LiteralPath $aside) {
+            if ($moved -or -not $hadJournal) {
                 $left = @()
                 try { $left = @(Get-TweakJournal) } catch { $left = @() }
                 [array]::Reverse($left)
@@ -10373,10 +10431,25 @@ function Invoke-SelfTest {
                     try { Undo-TweakRecord $r | Out-Null }
                     catch { Write-Log "Self-test cleanup: undo of $($r.Title) failed: $($_.Exception.Message)" }
                 }
-                try { Move-Item -LiteralPath $aside -Destination $Script:JournalFile -Force -ErrorAction Stop }
-                catch {
-                    Write-TestResult $false "Round trip: couldn't put the undo journal back from $aside ($($_.Exception.Message))"
-                    $failures++
+                if ($moved) {
+                    if (Test-Path -LiteralPath $aside) {
+                        try { Move-Item -LiteralPath $aside -Destination $Script:JournalFile -Force -ErrorAction Stop }
+                        catch {
+                            Write-TestResult $false "Round trip: couldn't put the undo journal back from $aside ($($_.Exception.Message))"
+                            $failures++
+                        }
+                    }
+                } else {
+                    # There was no real journal, so this one only holds test changes.
+                    # Keep it if some could not be undone, so Undo can still remove them.
+                    $remaining = 1
+                    try { $remaining = @(Get-TweakJournal).Count } catch {}
+                    if ($remaining -eq 0) {
+                        Remove-Item -LiteralPath $Script:JournalFile -Force -ErrorAction SilentlyContinue
+                    } else {
+                        Write-TestResult $false "Round trip: $remaining test change(s) could not be undone - they stay in the undo journal"
+                        $failures++
+                    }
                 }
             }
         }
