@@ -8704,6 +8704,663 @@ function Test-SlowNow {
 }
 
 # ============================================================
+# "WHY AM I LAGGING?" NETWORK CHECK (read-only)
+# Looks for real causes of lag instead of placebo TCP tweaks:
+# Wi-Fi vs cable, weak signal, 2.4 GHz, a cable that only links at
+# 100 Mbps, a VPN, Windows Update downloading in the background,
+# and packet loss at the router vs on the internet.
+# Nothing on the PC is changed. Pings only run if you say yes.
+# ============================================================
+$Script:NetVpnPattern = 'WireGuard|Wintun|TAP-Windows|OpenVPN|NordLynx|AnyConnect|PANGP|Fortinet|ZeroTier|Tailscale|Hamachi|Mullvad|ProtonVPN|Surfshark|ExpressVPN'
+$Script:NetInternetHost = '1.1.1.1'
+
+# $true when an adapter name/description looks like a VPN adapter
+function Test-NetworkVpnName {
+    param([string]$Text)
+    if (-not $Text) { return $false }
+    return [bool]($Text -match $Script:NetVpnPattern)
+}
+
+# "100 Mbps" / "1 Gbps" from bits per second
+function Format-LinkSpeed {
+    param([double]$BitsPerSecond)
+    if ($BitsPerSecond -ge [double]1000000000) { return ("{0:0.#} Gbps" -f ($BitsPerSecond / [double]1000000000)) }
+    return ("{0:0} Mbps" -f ($BitsPerSecond / [double]1000000))
+}
+
+# Adapter details (Name, Description, Medium, LinkSpeed) for an interface index, or $null
+function Get-NetworkAdapterInfo {
+    param([int]$InterfaceIndex)
+    $ad = $null
+    if (Get-Command Get-NetAdapter -ErrorAction SilentlyContinue) {
+        try { $ad = Get-NetAdapter -InterfaceIndex $InterfaceIndex -ErrorAction Stop | Select-Object -First 1 } catch { $ad = $null }
+        if (-not $ad) {
+            try { $ad = Get-NetAdapter -InterfaceIndex $InterfaceIndex -IncludeHidden -ErrorAction Stop | Select-Object -First 1 } catch { $ad = $null }
+        }
+    }
+    if ($ad) {
+        $medium = $null
+        try { if ($null -ne $ad.NdisPhysicalMedium) { $medium = [int]$ad.NdisPhysicalMedium } } catch {}
+        $speed = $null
+        try { if ($ad.ReceiveLinkSpeed) { $speed = [double]$ad.ReceiveLinkSpeed } } catch {}
+        return [pscustomobject]@{ Name = [string]$ad.Name; Description = [string]$ad.InterfaceDescription; Medium = $medium; LinkSpeed = $speed }
+    }
+    # Fallback without the NetAdapter module
+    $wa = $null
+    try { $wa = @(Get-CimSafe -Class Win32_NetworkAdapter -Filter "InterfaceIndex=$InterfaceIndex") | Where-Object { $_ } | Select-Object -First 1 } catch { $wa = $null }
+    if ($wa) {
+        $speed = $null
+        try { if ($wa.Speed) { $speed = [double]$wa.Speed } } catch {}
+        $name = [string]$wa.NetConnectionID
+        if (-not $name) { $name = [string]$wa.Name }
+        return [pscustomobject]@{ Name = $name; Description = [string]$wa.Name; Medium = $null; LinkSpeed = $speed }
+    }
+    return $null
+}
+
+# The connection Windows uses for the internet: the default route with the
+# lowest route + interface metric. Never throws.
+function Get-NetworkConnection {
+    $conn = [pscustomobject]@{
+        Found = $false; InterfaceIndex = $null; Gateway = ''; Name = ''; Description = ''
+        Medium = $null; LinkSpeed = $null; IsWifi = $false; IsEthernet = $false; IsMobile = $false; IsVirtual = $false
+    }
+    $cands = New-Object System.Collections.Generic.List[object]
+    if (Get-Command Get-NetRoute -ErrorAction SilentlyContinue) {
+        try {
+            $ifInfo = @{}
+            if (Get-Command Get-NetIPInterface -ErrorAction SilentlyContinue) {
+                try {
+                    foreach ($ipIf in @(Get-NetIPInterface -AddressFamily IPv4 -ErrorAction Stop)) {
+                        if ($ipIf) { $ifInfo[[int]$ipIf.InterfaceIndex] = $ipIf }
+                    }
+                } catch {}
+            }
+            foreach ($r in @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction Stop)) {
+                if (-not $r) { continue }
+                $idx = [int]$r.InterfaceIndex
+                $ifMetric = 0
+                if ($ifInfo.ContainsKey($idx)) {
+                    if ([string]$ifInfo[$idx].ConnectionState -eq 'Disconnected') { continue }
+                    try { $ifMetric = [int]$ifInfo[$idx].InterfaceMetric } catch { $ifMetric = 0 }
+                }
+                $rm = 0
+                try { $rm = [int]$r.RouteMetric } catch { $rm = 0 }
+                $cands.Add([pscustomobject]@{ Index = $idx; NextHop = [string]$r.NextHop; Metric = ($rm + $ifMetric) })
+            }
+        } catch { Write-Log "NETCHECK Get-NetRoute: $($_.Exception.Message)" }
+    }
+    if ($cands.Count -eq 0) {
+        # Fallback when the NetTCPIP module is missing (or found nothing)
+        try {
+            foreach ($r in @(Get-CimSafe -Class Win32_IP4RouteTable -Filter "Destination='0.0.0.0' AND Mask='0.0.0.0'")) {
+                if (-not $r) { continue }
+                $m = 0
+                try { $m = [int]$r.Metric1 } catch { $m = 0 }
+                $cands.Add([pscustomobject]@{ Index = [int]$r.InterfaceIndex; NextHop = [string]$r.NextHop; Metric = $m })
+            }
+        } catch { Write-Log "NETCHECK Win32_IP4RouteTable: $($_.Exception.Message)" }
+    }
+    if ($cands.Count -eq 0) { return $conn }
+
+    $best = @($cands | Sort-Object -Property Metric)[0]
+    $conn.Found = $true
+    $conn.InterfaceIndex = $best.Index
+    $conn.Gateway = $best.NextHop
+    $ad = $null
+    try { $ad = Get-NetworkAdapterInfo -InterfaceIndex $best.Index } catch { $ad = $null }
+    if ($ad) {
+        $conn.Name = $ad.Name
+        $conn.Description = $ad.Description
+        $conn.Medium = $ad.Medium
+        $conn.LinkSpeed = $ad.LinkSpeed
+    }
+    $label = "$($conn.Description) $($conn.Name)"
+    # NdisPhysicalMedium: 1 = wireless LAN, 8 = mobile broadband, 9 = Wi-Fi (native 802.11), 14 = Ethernet (802.3)
+    if ($null -ne $conn.Medium) {
+        $conn.IsWifi     = ($conn.Medium -eq 9 -or $conn.Medium -eq 1)
+        $conn.IsEthernet = ($conn.Medium -eq 14)
+        $conn.IsMobile   = ($conn.Medium -eq 8)
+    } else {
+        $conn.IsWifi     = [bool]($label -match 'Wi-?Fi|Wireless|WLAN|802\.11')
+        $conn.IsEthernet = (-not $conn.IsWifi) -and [bool]($label -match 'Ethernet|GbE|Gigabit')
+    }
+    $conn.IsVirtual = [bool]($label -match 'Hyper-V|Virtual|VMware|VirtualBox|vEthernet|Loopback')
+    return $conn
+}
+
+# Names of VPN adapters that carry internet traffic: the default-route adapter,
+# plus adapters of the 0.0.0.0/1 + 128.0.0.0/1 routes some VPNs use instead.
+function Get-NetworkVpnAdapters {
+    param($Conn)
+    $names = New-Object System.Collections.Generic.List[string]
+    if ($Conn -and $Conn.Found) {
+        $label = "$($Conn.Description) $($Conn.Name)"
+        if (Test-NetworkVpnName $label) {
+            $n = $Conn.Description
+            if (-not $n) { $n = $Conn.Name }
+            $names.Add([string]$n)
+        }
+    }
+    if (Get-Command Get-NetRoute -ErrorAction SilentlyContinue) {
+        foreach ($prefix in @('0.0.0.0/1', '128.0.0.0/1')) {
+            $routes = @()
+            try { $routes = @(Get-NetRoute -DestinationPrefix $prefix -ErrorAction Stop) } catch { $routes = @() }
+            foreach ($r in $routes) {
+                if (-not $r) { continue }
+                $ad = $null
+                try { $ad = Get-NetworkAdapterInfo -InterfaceIndex ([int]$r.InterfaceIndex) } catch { $ad = $null }
+                if (-not $ad) { continue }
+                if (Test-NetworkVpnName "$($ad.Description) $($ad.Name)") {
+                    $n = $ad.Description
+                    if (-not $n) { $n = $ad.Name }
+                    if (-not $names.Contains([string]$n)) { $names.Add([string]$n) }
+                }
+            }
+        }
+    }
+    return $names.ToArray()
+}
+
+# Reads "netsh wlan show interfaces" output. The labels are translated, so
+# values are found by their shape: "74%" / "74 %" (signal), "802.11ax"
+# (radio type), "5 GHz" (band, Windows 11 only). Channel is a fallback for
+# the band on Windows 10 and only understood for a few languages.
+function Get-WlanInfoFromText {
+    param([string[]]$Lines)
+    $info = [pscustomobject]@{ Signal = $null; Radio = $null; BandGHz = $null; Channel = $null }
+    if ($null -eq $Lines) { return $info }
+    foreach ($raw in $Lines) {
+        $line = [string]$raw
+        if ($null -eq $info.Signal) {
+            if ($line -match ':\s*(\d{1,3})\s*%\s*$') {
+                $n = [int]$Matches[1]
+                if ($n -le 100) { $info.Signal = $n }
+            } elseif ($line -match ':\s*%\s*(\d{1,3})\s*$') {
+                $n = [int]$Matches[1]
+                if ($n -le 100) { $info.Signal = $n }
+            }
+        }
+        if (-not $info.Radio -and $line -match ':\s*(802\.11[a-z0-9]+)\s*$') {
+            $info.Radio = ([string]$Matches[1]).ToLower()
+        }
+        if ($null -eq $info.BandGHz -and $line -match ':\s*(\d+([.,]\d+)?)\s*GHz\s*$') {
+            $num = ([string]$Matches[1]) -replace ',', '.'
+            $val = 0.0
+            if ([double]::TryParse($num, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$val)) {
+                $info.BandGHz = $val
+            }
+        }
+        if ($null -eq $info.Channel -and $line -match '^\s*(Channel|Kanal|Canal|Canale|Kanaal|Kana\u0142)\s*:\s*(\d{1,3})\s*$') {
+            $info.Channel = [int]$Matches[2]
+        }
+    }
+    return $info
+}
+
+# Advice texts for the Wi-Fi details (empty when everything is fine)
+function Get-WlanAdvice {
+    param($Info)
+    $out = New-Object System.Collections.Generic.List[string]
+    if (-not $Info -or $null -eq $Info.Signal) { return $out.ToArray() }
+    if ($Info.Signal -lt 60) {
+        $out.Add("Weak Wi-Fi signal ($($Info.Signal)%) - move closer to the router or use a cable")
+    }
+    $is24 = $false
+    if ($null -ne $Info.BandGHz) {
+        $is24 = ($Info.BandGHz -lt 3)
+    } elseif ($null -ne $Info.Channel -and $Info.Channel -ge 1 -and $Info.Channel -le 14) {
+        # Channels 1-14 are 2.4 GHz unless the radio is Wi-Fi 6E/7 (6 GHz reuses low channel numbers)
+        $is24 = -not ([string]$Info.Radio -match '802\.11(ax|be)')
+    }
+    if ($is24) {
+        if ([string]$Info.Radio -match '802\.11(ac|ax|be)') {
+            $out.Add("You're on 2.4 GHz Wi-Fi (slower and busier) - connect to your router's 5 GHz network")
+        } else {
+            $out.Add("You're on 2.4 GHz Wi-Fi (slower and busier) - if your router has a 5 GHz network (often the same name with '5G'), connect to it")
+        }
+    }
+    return $out.ToArray()
+}
+
+# Average, jitter (mean difference between consecutive replies) and loss %
+function Get-PingStats {
+    param([int[]]$Rtts, [int]$Sent)
+    $vals = @()
+    if ($null -ne $Rtts) { $vals = @($Rtts) }
+    $recv = $vals.Count
+    if ($Sent -lt $recv) { $Sent = $recv }
+    $avg = $null; $jit = $null; $max = $null
+    if ($recv -gt 0) {
+        $sum = 0.0
+        $max = $vals[0]
+        foreach ($v in $vals) {
+            $sum += $v
+            if ($v -gt $max) { $max = $v }
+        }
+        $avg = [math]::Round($sum / $recv, 1)
+        $jit = 0.0
+        if ($recv -gt 1) {
+            $d = 0.0
+            for ($i = 1; $i -lt $recv; $i++) { $d += [math]::Abs([double]$vals[$i] - [double]$vals[$i - 1]) }
+            $jit = [math]::Round($d / ($recv - 1), 1)
+        }
+    }
+    $loss = 0.0
+    if ($Sent -gt 0) { $loss = [math]::Round(100.0 * ($Sent - $recv) / $Sent, 1) }
+    return [pscustomobject]@{ Sent = $Sent; Received = $recv; AvgMs = $avg; JitterMs = $jit; MaxMs = $max; LossPct = $loss }
+}
+
+# Pings one address $Count times (one every $IntervalMs) and returns Get-PingStats.
+# Shows a progress bar when -Label is given.
+function Measure-PingTarget {
+    param([string]$Address, [int]$Count = 20, [int]$IntervalMs = 250, [int]$TimeoutMs = 1000, [string]$Label = '')
+    $rtts = New-Object System.Collections.Generic.List[int]
+    $sent = 0
+    $pinger = $null
+    try {
+        $pinger = New-Object System.Net.NetworkInformation.Ping
+        for ($i = 1; $i -le $Count; $i++) {
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $sent++
+            try {
+                $reply = $pinger.Send($Address, $TimeoutMs)
+                if ($reply -and $reply.Status -eq [System.Net.NetworkInformation.IPStatus]::Success) { $rtts.Add([int]$reply.RoundtripTime) }
+            } catch { Write-Log "NETCHECK ping $Address failed: $($_.Exception.Message)" }
+            if ($Label) {
+                try { Write-Progress -Activity 'Measuring your connection' -Status "$Label - ping $i of $Count" -PercentComplete ([int](100 * $i / $Count)) } catch {}
+            }
+            $sw.Stop()
+            $wait = $IntervalMs - [int]$sw.ElapsedMilliseconds
+            if ($i -lt $Count -and $wait -gt 0) { Start-Sleep -Milliseconds $wait }
+        }
+    } catch {
+        Write-Log "NETCHECK ping setup failed: $($_.Exception.Message)"
+    } finally {
+        if ($Label) { try { Write-Progress -Activity 'Measuring your connection' -Completed } catch {} }
+        if ($pinger) { try { $pinger.Dispose() } catch {} }
+    }
+    return (Get-PingStats -Rtts $rtts.ToArray() -Sent $sent)
+}
+
+function Format-PingStats {
+    param($Stats)
+    if (-not $Stats -or $Stats.Sent -le 0) { return 'not measured' }
+    if ($Stats.Received -eq 0) { return "no replies ($($Stats.Sent) sent)" }
+    return ("{0:0.#} ms average, {1:0.#} ms jitter, {2:0.#}% lost ({3} of {4} replies)" -f $Stats.AvgMs, $Stats.JitterMs, $Stats.LossPct, $Stats.Received, $Stats.Sent)
+}
+
+# Turns router + internet ping results into advice items (Level OK/INFO/WARN, Text).
+# $Gateway can be $null (no router address to ping).
+function Get-PingAdvice {
+    param($Gateway, $Internet, [bool]$IsWifi)
+    $out = New-Object System.Collections.Generic.List[object]
+    $gwKnown = [bool]($Gateway -and $Gateway.Sent -gt 0)
+    $gwNoReply = $gwKnown -and $Gateway.Received -eq 0
+    $gwBad = $gwKnown -and $Gateway.Received -gt 0 -and ($Gateway.AvgMs -gt 15 -or $Gateway.JitterMs -gt 10 -or $Gateway.LossPct -ge 2)
+    $gwFine = $gwKnown -and $Gateway.Received -gt 0 -and -not $gwBad
+    $netKnown = [bool]($Internet -and $Internet.Sent -gt 0)
+    $netNoReply = $netKnown -and $Internet.Received -eq 0
+    $netBad = $netKnown -and $Internet.Received -gt 0 -and ($Internet.LossPct -ge 2 -or $Internet.JitterMs -gt 25)
+    $netFine = $netKnown -and $Internet.Received -gt 0 -and -not $netBad
+
+    if ($gwBad) {
+        $where = 'cable, network card or router'
+        if ($IsWifi) { $where = 'Wi-Fi' }
+        $out.Add([pscustomobject]@{ Level = 'WARN'; Text = "The problem is between this PC and your router ($where): router ping $(Format-PingStats $Gateway)" })
+    } elseif ($gwNoReply -and $netNoReply) {
+        $out.Add([pscustomobject]@{ Level = 'WARN'; Text = 'Nothing answered the pings - you may be offline, or a firewall blocks pings' })
+    } elseif ($netNoReply) {
+        $out.Add([pscustomobject]@{ Level = 'WARN'; Text = "$($Script:NetInternetHost) didn't answer at all - your internet may be down, or this network blocks it" })
+    } elseif ($netBad) {
+        if ($gwFine) {
+            $out.Add([pscustomobject]@{ Level = 'WARN'; Text = "Lag spikes come from your internet connection or other devices on your network (someone streaming or downloading): internet ping $(Format-PingStats $Internet)" })
+        } else {
+            $out.Add([pscustomobject]@{ Level = 'WARN'; Text = "Lag spikes on the way to the internet: $(Format-PingStats $Internet) (the router couldn't be tested, so it may be your Wi-Fi/cable or your internet)" })
+        }
+    }
+    if ($gwNoReply -and $netFine) {
+        $out.Add([pscustomobject]@{ Level = 'INFO'; Text = "Your router doesn't answer pings (normal - many routers ignore them)" })
+    }
+    if ($netFine -and -not $gwBad) {
+        if ($Internet.AvgMs -gt 100) {
+            $out.Add([pscustomobject]@{ Level = 'INFO'; Text = "Stable, but the internet ping is high ($($Internet.AvgMs) ms) - normal for mobile, satellite or rural internet" })
+        } else {
+            $out.Add([pscustomobject]@{ Level = 'OK'; Text = "Your connection looks stable (internet $($Internet.AvgMs) ms, $($Internet.LossPct)% lost)" })
+        }
+    }
+    return $out.ToArray()
+}
+
+# Big downloads running in the background (Windows Update / Store via Delivery
+# Optimization, and BITS jobs). Never throws.
+function Get-BackgroundDownloads {
+    $res = [pscustomobject]@{ DoCount = 0; DoBytes = [double]0; BitsCount = 0; BitsBytes = [double]0; BitsNames = @() }
+    if (Get-Command Get-DeliveryOptimizationStatus -ErrorAction SilentlyContinue) {
+        try {
+            foreach ($d in @(Get-DeliveryOptimizationStatus -ErrorAction Stop -WarningAction SilentlyContinue)) {
+                if (-not $d) { continue }
+                if ([string]$d.Status -eq 'Downloading') {
+                    $res.DoCount = $res.DoCount + 1
+                    try { if ($d.FileSize) { $res.DoBytes += [double]$d.FileSize } } catch {}
+                }
+            }
+        } catch { Write-Log "NETCHECK Get-DeliveryOptimizationStatus: $($_.Exception.Message)" }
+    }
+    if (Get-Command Get-BitsTransfer -ErrorAction SilentlyContinue) {
+        try {
+            $names = New-Object System.Collections.Generic.List[string]
+            foreach ($j in @(Get-BitsTransfer -AllUsers -ErrorAction Stop -WarningAction SilentlyContinue)) {
+                if (-not $j) { continue }
+                if ([string]$j.JobState -eq 'Transferring') {
+                    $res.BitsCount = $res.BitsCount + 1
+                    try {
+                        $total = [double]$j.BytesTotal
+                        # An unknown size is reported as UInt64.MaxValue
+                        if ($total -gt 0 -and $total -lt [double]1e15) {
+                            $left = $total - [double]$j.BytesTransferred
+                            if ($left -gt 0) { $res.BitsBytes += $left }
+                        }
+                    } catch {}
+                    $dn = [string]$j.DisplayName
+                    if ($dn -and -not $names.Contains($dn)) { $names.Add($dn) }
+                }
+            }
+            $res.BitsNames = $names.ToArray()
+        } catch { Write-Log "NETCHECK Get-BitsTransfer: $($_.Exception.Message)" }
+    }
+    return $res
+}
+
+# PC check-up menu: "Why am I lagging? (network check)"
+function Invoke-NetworkCheck {
+    Section "Why am I lagging? (network check)"
+    Info "Looks for real causes of lag. Read-only: nothing on your PC is changed."
+    $summary = New-Object System.Collections.Generic.List[string]
+    $pinged = $false
+    try {
+        # ---- Active connection ----
+        $conn = $null
+        try { $conn = Get-NetworkConnection } catch { $conn = $null; Write-Log "NETCHECK connection: $($_.Exception.Message)" }
+        $isWifi = $false
+        $gw = ''
+        Write-Host ""
+        Write-Host "   Your connection" -ForegroundColor White
+        if (-not $conn -or -not $conn.Found) {
+            Warn "No active network connection found (no default gateway) - are you connected?"
+            $summary.Add('No active network connection was found')
+        } else {
+            $isWifi = [bool]$conn.IsWifi
+            $adName = $conn.Description
+            if (-not $adName) { $adName = $conn.Name }
+            if (-not $adName) { $adName = "interface $($conn.InterfaceIndex)" }
+            $kind = 'network adapter'
+            if ($conn.IsWifi) { $kind = 'Wi-Fi' }
+            elseif ($conn.IsMobile) { $kind = 'mobile data' }
+            elseif ($conn.IsEthernet) { $kind = 'cable (Ethernet)' }
+            $speedText = ''
+            if ($conn.LinkSpeed -and $conn.LinkSpeed -gt 0) { $speedText = " at $(Format-LinkSpeed $conn.LinkSpeed)" }
+            Info "Connected by $kind$speedText - $adName"
+            $ipTmp = $null
+            if ($conn.Gateway -and $conn.Gateway -ne '0.0.0.0' -and [System.Net.IPAddress]::TryParse([string]$conn.Gateway, [ref]$ipTmp)) {
+                $gw = [string]$conn.Gateway
+                Info "Router (gateway): $gw"
+            }
+
+            if ($conn.IsMobile) {
+                Info "Mobile (4G/5G) connections have higher, changing ping - use Wi-Fi or a cable for gaming if you can."
+                $summary.Add('You are on mobile data, which has higher and less stable ping')
+            }
+            if ($conn.IsEthernet -and -not $conn.IsVirtual -and $conn.LinkSpeed -and $conn.LinkSpeed -gt 0 -and $conn.LinkSpeed -lt [double]1000000000) {
+                $sp = Format-LinkSpeed $conn.LinkSpeed
+                Info "Your cable link is only $sp - usually a damaged/old cable or port; try another cable or router port."
+                $summary.Add("Cable link is only $sp (try another cable or port)")
+            }
+
+            # ---- VPN ----
+            $vpns = @()
+            try { $vpns = @(Get-NetworkVpnAdapters $conn) } catch { $vpns = @() }
+            if ($vpns.Count -gt 0) {
+                Info "VPN in use ($($vpns -join ', ')): a VPN adds latency - turn it off for gaming unless you need it."
+                $summary.Add('A VPN is on (adds latency)')
+            }
+
+            # ---- Wi-Fi details ----
+            if ($isWifi) {
+                $isServer = $false
+                try {
+                    if ($Script:Sys) { $isServer = [bool]$Script:Sys.IsServer }
+                    else {
+                        $os = @(Get-CimSafe -Class Win32_OperatingSystem) | Where-Object { $_ } | Select-Object -First 1
+                        if ($os -and [int]$os.ProductType -gt 1) { $isServer = $true }
+                    }
+                } catch {}
+                $wlanRunning = $false
+                try {
+                    $svc = Get-Service -Name 'WlanSvc' -ErrorAction SilentlyContinue
+                    if ($svc -and [string]$svc.Status -eq 'Running') { $wlanRunning = $true }
+                } catch {}
+                if ($isServer) {
+                    Info "Wi-Fi details unavailable on Windows Server."
+                } elseif (-not $wlanRunning -or -not (Get-Command netsh.exe -ErrorAction SilentlyContinue)) {
+                    Info "Wi-Fi details unavailable (the WLAN AutoConfig service isn't running)."
+                } else {
+                    $wl = @()
+                    try { $wl = @(& netsh.exe wlan show interfaces 2>$null | ForEach-Object { [string]$_ }) } catch { $wl = @() }
+                    $wi = Get-WlanInfoFromText -Lines $wl
+                    if ($null -eq $wi.Signal) {
+                        Info "Wi-Fi details unavailable (Windows 11 hides them when Location is off)."
+                    } else {
+                        $parts = @("signal $($wi.Signal)%")
+                        if ($wi.Radio) { $parts += $wi.Radio }
+                        if ($null -ne $wi.BandGHz) { $parts += ("{0:0.#} GHz" -f $wi.BandGHz) }
+                        elseif ($null -ne $wi.Channel) { $parts += "channel $($wi.Channel)" }
+                        Info "Wi-Fi: $($parts -join ', ')"
+                        $wAdv = @(Get-WlanAdvice $wi)
+                        foreach ($t in $wAdv) {
+                            Warn $t
+                            $summary.Add($t)
+                        }
+                        if ($wAdv.Count -eq 0) { Done "Wi-Fi signal and band look fine" }
+                    }
+                }
+            }
+        }
+
+        # ---- Background downloads ----
+        Write-Host ""
+        Write-Host "   Background downloads" -ForegroundColor White
+        $dl = $null
+        try { $dl = Get-BackgroundDownloads } catch { $dl = $null }
+        $anyDl = $false
+        if ($dl -and $dl.DoCount -gt 0) {
+            $anyDl = $true
+            $t = 'Windows Update (or the Microsoft Store) is downloading right now - this can cause lag'
+            if ($dl.DoBytes -gt 0) { $t = "Windows Update (or the Microsoft Store) is downloading $(Format-Size $dl.DoBytes) right now - this can cause lag" }
+            Warn $t
+            $summary.Add($t)
+        }
+        if ($dl -and $dl.BitsCount -gt 0) {
+            $anyDl = $true
+            $who = ''
+            if (@($dl.BitsNames).Count -gt 0) { $who = " ($(Get-Short (@($dl.BitsNames) -join ', ') 60))" }
+            $left = ''
+            if ($dl.BitsBytes -gt 0) { $left = ", $(Format-Size $dl.BitsBytes) left" }
+            $t = "$($dl.BitsCount) background download(s) running$who$left - this can cause lag"
+            Warn $t
+            $summary.Add($t)
+        }
+        if ($anyDl) {
+            Info "Let them finish, or pause updates in Settings > Windows Update while you play."
+        } else {
+            Done "Nothing big is downloading in the background"
+        }
+
+        # ---- Latency / packet loss ----
+        if (Ask "Measure your connection? It pings your router and Cloudflare's public DNS ($($Script:NetInternetHost)) - nothing about you is sent." 'CHOICE' 'Takes about 10 seconds. Pause downloads and streams for a fair result.') {
+            $pinged = $true
+            Write-Host ""
+            Write-Host "   Ping test" -ForegroundColor White
+            $gwStats = $null
+            if ($gw) {
+                $gwStats = Measure-PingTarget -Address $gw -Label "Your router ($gw)"
+                Info "Router   ($gw): $(Format-PingStats $gwStats)"
+            } else {
+                Info "No router address found - only the internet is tested."
+            }
+            $netStats = Measure-PingTarget -Address $Script:NetInternetHost -Label "Internet ($($Script:NetInternetHost))"
+            Info "Internet ($($Script:NetInternetHost)): $(Format-PingStats $netStats)"
+            foreach ($a in @(Get-PingAdvice -Gateway $gwStats -Internet $netStats -IsWifi $isWifi)) {
+                if (-not $a) { continue }
+                switch ($a.Level) {
+                    'WARN'  { Warn $a.Text; $summary.Add($a.Text) }
+                    'OK'    { Done $a.Text }
+                    default { Info $a.Text }
+                }
+            }
+        } else {
+            Skip "Ping test"
+        }
+    } catch {
+        Warn "The network check stopped early: $($_.Exception.Message)"
+        Write-Log "NETCHECK failed: $($_.Exception.Message)"
+    }
+
+    # ---- Summary ----
+    Write-Host ""
+    Write-Host "   Summary" -ForegroundColor White
+    if ($summary.Count -eq 0) {
+        if ($pinged) { Done "No obvious cause of lag found on this PC or your network." }
+        else { Done "No obvious cause of lag found (the ping test was skipped)." }
+        Info "If a game still lags, its server may be far away or busy - pick a closer server or region."
+    } else {
+        foreach ($s in $summary) { Write-Host "   - $s" -ForegroundColor Yellow }
+        if ($isWifi) { Info "Tip: a network cable is always more stable than Wi-Fi for gaming." }
+    }
+    Write-Log "NETCHECK summary: $($summary.Count) finding(s): $($summary -join ' | ')"
+}
+
+# Self-test for the network check (read-only). Returns the number of failures.
+function Test-NetworkCheck {
+    $fails = 0
+
+    # Ping statistics on made-up numbers
+    $st = $null
+    try { $st = Get-PingStats -Rtts @(10, 20, 10, 20) -Sent 5 } catch { $st = $null }
+    $ok = [bool]($st -and $st.AvgMs -eq 15 -and $st.JitterMs -eq 10 -and $st.LossPct -eq 20 -and $st.Received -eq 4 -and $st.MaxMs -eq 20)
+    Write-TestResult $ok "Network check: ping stats for 10,20,10,20 (5 sent) = avg $($st.AvgMs), jitter $($st.JitterMs), loss $($st.LossPct)% (want 15, 10, 20)"
+    if (-not $ok) { $fails++ }
+    $st = $null
+    try { $st = Get-PingStats -Rtts @() -Sent 4 } catch { $st = $null }
+    $ok = [bool]($st -and $st.Received -eq 0 -and $st.LossPct -eq 100 -and $null -eq $st.AvgMs)
+    Write-TestResult $ok "Network check: no replies = 100% loss"
+    if (-not $ok) { $fails++ }
+
+    # Ping advice: which side the problem is on
+    $good = Get-PingStats -Rtts @(2, 3, 2, 3, 2) -Sent 5
+    $badGw = Get-PingStats -Rtts @(5, 60, 8, 90, 4) -Sent 5
+    $lossy = Get-PingStats -Rtts @(20, 21, 20, 22) -Sent 5
+    $none = Get-PingStats -Rtts @() -Sent 5
+    $netOk = Get-PingStats -Rtts @(20, 21, 20, 22, 21) -Sent 5
+    $a1 = @(Get-PingAdvice -Gateway $badGw -Internet $lossy -IsWifi $true)
+    $a2 = @(Get-PingAdvice -Gateway $good -Internet $lossy -IsWifi $true)
+    $a3 = @(Get-PingAdvice -Gateway $none -Internet $netOk -IsWifi $false)
+    $ok = ($a1.Count -ge 1 -and $a1[0].Level -eq 'WARN' -and $a1[0].Text -match 'router \(Wi-Fi\)') -and
+          ($a2.Count -ge 1 -and $a2[0].Level -eq 'WARN' -and $a2[0].Text -match 'internet connection') -and
+          (@($a3 | Where-Object { $_.Level -eq 'INFO' -and $_.Text -match "doesn't answer pings" }).Count -eq 1) -and
+          (@($a3 | Where-Object { $_.Level -eq 'WARN' }).Count -eq 0)
+    Write-TestResult $ok "Network check: ping advice blames Wi-Fi, internet or nobody correctly"
+    if (-not $ok) { $fails++ }
+
+    # netsh output in English (Windows 11) and German
+    $en = @(
+        'There is 1 interface on the system:'
+        ''
+        '    Name                   : Wi-Fi'
+        '    Description            : Realtek RTL8822BE 802.11ac PCIe Adapter'
+        '    State                  : connected'
+        '    SSID                   : HomeNet'
+        '    Radio type             : 802.11ac'
+        '    Authentication         : WPA2-Personal'
+        '    Band                   : 2.4 GHz'
+        '    Channel                : 6'
+        '    Receive rate (Mbps)    : 144.4'
+        '    Transmit rate (Mbps)   : 144.4'
+        '    Signal                 : 52%'
+        '    Profile                : HomeNet'
+    )
+    $de = @(
+        'Es ist 1 Schnittstelle auf dem System vorhanden:'
+        ''
+        '    Name                   : WLAN'
+        '    Beschreibung           : Intel(R) Wi-Fi 6 AX201 160MHz'
+        '    Status                 : Verbunden'
+        '    SSID                   : Heimnetz'
+        '    Funktyp                : 802.11ax'
+        '    Band                   : 5 GHz'
+        '    Kanal                  : 36'
+        '    Empfangsrate (MBit/s)  : 1201'
+        '    Signal                 : 74 %'
+    )
+    $wEn = $null; $wDe = $null; $wNone = $null
+    try {
+        $wEn = Get-WlanInfoFromText -Lines $en
+        $wDe = Get-WlanInfoFromText -Lines $de
+        $wNone = Get-WlanInfoFromText -Lines @('Network shell commands need location permission to access WLAN information.')
+    } catch {}
+    $ok = [bool]($wEn -and $wEn.Signal -eq 52 -and $wEn.Radio -eq '802.11ac' -and $wEn.BandGHz -eq 2.4 -and $wEn.Channel -eq 6)
+    Write-TestResult $ok "Network check: English netsh output read (signal $($wEn.Signal), $($wEn.Radio), $($wEn.BandGHz) GHz)"
+    if (-not $ok) { $fails++ }
+    $ok = [bool]($wDe -and $wDe.Signal -eq 74 -and $wDe.Radio -eq '802.11ax' -and $wDe.BandGHz -eq 5 -and $wDe.Channel -eq 36)
+    Write-TestResult $ok "Network check: German netsh output read (signal $($wDe.Signal), $($wDe.Radio), $($wDe.BandGHz) GHz)"
+    if (-not $ok) { $fails++ }
+    $ok = [bool]($wNone -and $null -eq $wNone.Signal)
+    Write-TestResult $ok "Network check: netsh output without Wi-Fi details gives no signal"
+    if (-not $ok) { $fails++ }
+    $advEn = @(Get-WlanAdvice $wEn)
+    $advDe = @(Get-WlanAdvice $wDe)
+    $ok = ($advEn.Count -eq 2 -and $advEn[0] -match 'Weak' -and $advEn[1] -match '5 GHz network$' -and $advDe.Count -eq 0)
+    Write-TestResult $ok "Network check: Wi-Fi advice (weak signal + 2.4 GHz found, nothing for a good 5 GHz link)"
+    if (-not $ok) { $fails++ }
+
+    # VPN names
+    $ok = (Test-NetworkVpnName 'WireGuard Tunnel') -and (Test-NetworkVpnName 'TAP-Windows Adapter V9') -and
+          -not (Test-NetworkVpnName 'Intel(R) Ethernet Connection (7) I219-V') -and -not (Test-NetworkVpnName '')
+    Write-TestResult $ok "Network check: VPN adapters recognised by name"
+    if (-not $ok) { $fails++ }
+
+    # A real ping to this PC
+    $lo = $null
+    try { $lo = Measure-PingTarget -Address '127.0.0.1' -Count 3 -IntervalMs 0 -TimeoutMs 1000 } catch { $lo = $null }
+    $ok = [bool]($lo -and $lo.Sent -eq 3 -and $lo.Received -ge 1)
+    Write-TestResult $ok "Network check: ping to 127.0.0.1 replies ($(Format-PingStats $lo))"
+    if (-not $ok) { $fails++ }
+
+    # The connection lookup never throws
+    $c = $null
+    $threw = $false
+    try { $c = Get-NetworkConnection } catch { $threw = $true }
+    $desc = 'none found'
+    if ($c -and $c.Found) { $desc = "interface $($c.InterfaceIndex) '$($c.Description)', gateway $($c.Gateway)" }
+    Write-TestResult (-not $threw) "Network check: active connection lookup works ($desc)"
+    if ($threw) { $fails++ }
+
+    # The whole check in non-interactive mode (no pings, since Ask says No)
+    $oldNI = $Script:NonInteractive
+    try {
+        $Script:NonInteractive = $true
+        Invoke-NetworkCheck | Out-Null
+        Write-TestResult $true 'Network check: runs without errors in non-interactive mode'
+    } catch {
+        Write-TestResult $false "Network check threw: $($_.Exception.Message)"
+        $fails++
+    } finally {
+        $Script:NonInteractive = $oldNI
+    }
+    return [int]$fails
+}
+
+# ============================================================
 # SELF-TEST (run by GitHub Actions on a real Windows machine)
 #   -SelfTest              : scan + preview every tweak, change nothing
 #   -SelfTest -RoundTrip   : also APPLY every tweak, UNDO it, and check
@@ -8889,6 +9546,7 @@ function Invoke-SelfTest {
     $failures += [int](Test-SupportStatus)
     $failures += [int](Test-RuntimeCheck)
     $failures += [int](Test-SlowNow)
+    $failures += [int](Test-NetworkCheck)
 
     Write-Host ""
     if ($failures -eq 0) { Write-Host "SELF-TEST PASSED" -ForegroundColor Green; return 0 }
