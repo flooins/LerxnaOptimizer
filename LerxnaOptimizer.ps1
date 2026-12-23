@@ -484,7 +484,8 @@ function Set-Reg {
         $created = if ($old.KeyExists) { $null } else { Get-MissingKeyRoot $Path }
         Write-RegData $Path $Name $Value $Type
         Save-JournalChange @{ Kind = 'Reg'; Path = $Path; Name = $Name; Existed = $old.Exists; OldKind = $old.Kind
-                              OldValue = (ConvertTo-JournalData $old.Value $old.Kind); CreatedKey = $created }
+                              OldValue = (ConvertTo-JournalData $old.Value $old.Kind); CreatedKey = $created
+                              NewExists = $true; NewKind = $Type; NewValue = (ConvertTo-JournalData $Value $Type) }
         Write-Log "REG $label = $(Format-RegData $Value $Type) (was: $(Format-RegState $old))"
     } catch {
         Write-Log "REG FAILED $label : $($_.Exception.Message)"
@@ -505,7 +506,7 @@ function Remove-Reg {
     try {
         Remove-RegData $Path $Name
         Save-JournalChange @{ Kind = 'Reg'; Path = $Path; Name = $Name; Existed = $true; OldKind = $old.Kind
-                              OldValue = (ConvertTo-JournalData $old.Value $old.Kind); CreatedKey = $null }
+                              OldValue = (ConvertTo-JournalData $old.Value $old.Kind); CreatedKey = $null; NewExists = $false }
         Write-Log "REG deleted $label (was: $(Format-RegState $old))"
     } catch {
         Write-Log "REG DELETE FAILED $label : $($_.Exception.Message)"
@@ -559,7 +560,7 @@ function Set-ServiceStartup {
         return
     }
     if ($same) { return }
-    Save-JournalChange @{ Kind = 'Service'; Name = $Name; OldStart = $st.Start; OldDelayed = $st.Delayed; WasRunning = $st.Running }
+    Save-JournalChange @{ Kind = 'Service'; Name = $Name; OldStart = $st.Start; OldDelayed = $st.Delayed; WasRunning = $st.Running; NewStart = $target }
     if ($willStop) { Stop-Service -Name $Name -Force -ErrorAction SilentlyContinue }
     if ($st.Start -ne $target) {
         try { Set-Service -Name $Name -StartupType $Type -ErrorAction Stop }
@@ -688,16 +689,18 @@ function Set-PowerScheme {
     }
 
     powercfg /setactive $target | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Write-Log "POWER could not switch to $Label ($target), powercfg exited with $LASTEXITCODE"
+    $code = $LASTEXITCODE
+    if ($code -ne 0) {
+        Write-Log "POWER could not switch to $Label ($target), powercfg exited with $code"
         # Don't leave a copy behind that nothing will ever undo
         if ($created) { powercfg /delete $target 2>$null | Out-Null }
-        return $false
+        # The plan exists but Windows refused to switch: that's a real failure, not "not available"
+        throw "Couldn't switch to the $Label plan (powercfg exited with $code)"
     }
     # Journal order matters: Undo goes newest first, so the old plan is re-activated
     # BEFORE the copy is deleted (Windows won't delete the active plan).
     if ($created) { Save-JournalChange @{ Kind = 'PowerSchemeCreated'; Guid = $target; Name = $Label } }
-    if ($current) { Save-JournalChange @{ Kind = 'Power'; OldScheme = $current.Guid; OldName = $current.Name } }
+    if ($current) { Save-JournalChange @{ Kind = 'Power'; OldScheme = $current.Guid; OldName = $current.Name; NewScheme = $target } }
     Write-Log "POWER plan -> $Label $target$(if ($created) { ' (created)' }) (was: $(if ($current) { $current.Name }))"
     return $true
 }
@@ -727,7 +730,13 @@ function Set-PowerTimeoutAC {
     $scheme = Get-ActivePowerScheme
     if (-not $scheme) { return }
     $old = Get-PowerValueAC $scheme.Guid 'SUB_SLEEP' $Setting
-    $same = ($null -ne $old) -and ([int64]$old -eq $Seconds)
+    # Hidden or unsupported here (e.g. Hibernate after, on a PC without hibernation): leave it alone
+    if ($null -eq $old) {
+        if ($Script:Preview) { Add-PreviewLine 'no change' "$Label isn't available on this PC" }
+        else { Write-Log "POWER $Setting isn't available on this PC, left unchanged" }
+        return
+    }
+    $same = ([int64]$old -eq $Seconds)
     if ($Script:Preview) {
         if ($same) { Add-PreviewLine 'no change' "$Label (plugged in) is already $(Format-Timeout $Seconds)" }
         else       { Add-PreviewLine 'would set' "$Label (plugged in) = $(Format-Timeout $Seconds)   (now: $(Format-Timeout $old))" }
@@ -743,7 +752,7 @@ function Set-PowerTimeoutAC {
     # Re-applying the active plan makes the new value take effect now
     powercfg /setactive $scheme.Guid | Out-Null
     if ($LASTEXITCODE -ne 0) { Write-Log "POWER $Setting AC was saved but re-applying the plan exited with $LASTEXITCODE" }
-    if ($null -ne $old) { Save-JournalChange @{ Kind = 'PowerValue'; Scheme = $scheme.Guid; Sub = 'SUB_SLEEP'; Setting = $Setting; OldAC = $old } }
+    Save-JournalChange @{ Kind = 'PowerValue'; Scheme = $scheme.Guid; Sub = 'SUB_SLEEP'; Setting = $Setting; OldAC = $old; NewAC = $Seconds }
     Write-Log "POWER $Setting AC = $Seconds (was: $old)"
 }
 
@@ -769,7 +778,7 @@ function Set-Hibernation {
         Write-Log "POWER FAILED hibernation $word : powercfg exited with $LASTEXITCODE"
         return
     }
-    Save-JournalChange @{ Kind = 'Hibernate'; WasOn = $was }
+    Save-JournalChange @{ Kind = 'Hibernate'; WasOn = $was; NewOn = $On }
     Write-Log "POWER hibernation $word"
 }
 
@@ -839,8 +848,11 @@ function Start-TweakRecord {
     $existing = @(Get-TweakJournal | Where-Object { $_.Title -eq $Title }) | Select-Object -First 1
     $changes = @()
     if ($existing) { $changes = @($existing.Changes | Where-Object { $_ }) }
+    # Windows build at the time, so the drift check can say "Windows was updated since"
+    $build = $null
+    if ($Script:Sys -and $Script:Sys.Build) { $build = [int]$Script:Sys.Build }
     $Script:CurrentRecord = [pscustomobject]@{
-        Title = $Title; Date = (Get-Date).ToString('yyyy-MM-dd HH:mm'); Explorer = $Explorer; Changes = $changes
+        Title = $Title; Date = (Get-Date).ToString('yyyy-MM-dd HH:mm'); Explorer = $Explorer; Changes = $changes; Build = $build
     }
 }
 
@@ -863,9 +875,20 @@ function Save-JournalChange {
     if (-not $Script:CurrentRecord) { return }
     $id = Get-ChangeId $Change
     # If this tweak was applied before, keep the ORIGINAL value from the first time
-    if (@($Script:CurrentRecord.Changes | Where-Object { $_.Id -eq $id }).Count -gt 0) { return }
-    $Change.Id = $id
-    $Script:CurrentRecord.Changes = @($Script:CurrentRecord.Changes) + @([pscustomobject]$Change)
+    # (so Undo still goes back to how the PC was before any tweak). Only the New*
+    # fields - what the tweak set - are refreshed, for the "Did Windows undo my tweaks?" check.
+    $existing = @($Script:CurrentRecord.Changes | Where-Object { $_.Id -eq $id }) | Select-Object -First 1
+    if ($existing) {
+        $newKeys = @($Change.Keys | Where-Object { [string]$_ -like 'New*' })
+        if ($newKeys.Count -eq 0) { return }
+        foreach ($k in $newKeys) {
+            if ($existing.PSObject.Properties[[string]$k]) { $existing.PSObject.Properties.Remove([string]$k) }
+            $existing.PSObject.Properties.Add([System.Management.Automation.PSNoteProperty]::new([string]$k, $Change[$k]))
+        }
+    } else {
+        $Change.Id = $id
+        $Script:CurrentRecord.Changes = @($Script:CurrentRecord.Changes) + @([pscustomobject]$Change)
+    }
     # Saved straight away, so even if something crashes halfway the change can still be undone
     $others = @(Get-TweakJournal | Where-Object { $_.Title -ne $Script:CurrentRecord.Title })
     Save-TweakJournal (@($others) + @($Script:CurrentRecord))
@@ -907,7 +930,13 @@ function Undo-Change {
         'Service'    { Restore-ServiceState $Change }
         'Task'       { Enable-ScheduledTask -TaskPath $Change.TaskPath -TaskName $Change.TaskName -ErrorAction Stop | Out-Null }
         'Power' {
-            powercfg /setactive $Change.OldScheme | Out-Null
+            $target = $Change.OldScheme
+            # The old plan is gone (e.g. a copy that was deleted since): Balanced is the safe fallback
+            if (-not (Test-PowerSchemeListed $target)) {
+                Write-Log "UNDO power plan $($Change.OldName) ($target) no longer exists, switching to Balanced instead"
+                $target = $Script:BalancedScheme
+            }
+            powercfg /setactive $target | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "powercfg exited with $LASTEXITCODE" }
         }
         'PowerSchemeCreated' {
@@ -988,7 +1017,13 @@ function Test-ChangeRestored {
             try { $t = Get-ScheduledTask -TaskPath $Change.TaskPath -TaskName $Change.TaskName -ErrorAction Stop } catch {}
             return ($null -ne $t -and $t.State -ne 'Disabled')
         }
-        'Power'      { $cur = Get-ActivePowerScheme; return ($null -ne $cur -and $cur.Guid -eq $Change.OldScheme) }
+        'Power' {
+            $cur = Get-ActivePowerScheme
+            if ($null -eq $cur) { return $false }
+            # Undo falls back to Balanced when the old plan no longer exists
+            if (-not (Test-PowerSchemeListed $Change.OldScheme)) { return ($cur.Guid -eq $Script:BalancedScheme) }
+            return ($cur.Guid -eq $Change.OldScheme)
+        }
         'PowerSchemeCreated' { return (-not (Test-PowerSchemeListed $Change.Guid)) }
         'PowerValue' {
             if (-not (Test-PowerSchemeListed $Change.Scheme)) { return $true }   # its plan was a copy that got deleted
@@ -1625,6 +1660,7 @@ function Show-SystemReport {
     if ($s.ConsoleUser -and $s.RunningAs -and ($s.ConsoleUser -ne $s.RunningAs)) {
         $tips += "You're signed in as $($s.ConsoleUser) but running this as $($s.RunningAs). Per-user settings (dark mode, taskbar, your startup apps) will apply to $($s.RunningAs)."
     }
+    try { $driftTip = Get-DriftTip; if ($driftTip) { $tips += $driftTip } } catch {}
     if ($tips.Count) {
         Write-Host ""
         Write-Host "   Tips for your PC:" -ForegroundColor Cyan
@@ -4576,6 +4612,441 @@ function Test-CrashReport {
 }
 
 # ============================================================
+# TWEAK DRIFT CHECK ("Did Windows undo my tweaks?")
+# Big Windows updates quietly put some settings back (ads, telemetry,
+# Widgets, Edge...). Every undo journal entry also stores what the tweak
+# SET (the New* fields), so we can see which settings Windows changed
+# back and re-apply just those tweaks. Undo still goes back to the true
+# originals: re-applying a tweak never overwrites the Old* fields
+# (Start-TweakRecord reuses the existing record, Save-JournalChange keeps
+# the first entry for each setting and only refreshes its New* fields).
+# ============================================================
+
+# Is this change still the way the tweak set it?
+# $true = yes, $false = something changed it back, $null = can't tell
+# (journal from an older version without New* fields, notes, created plans,
+# or the service/task/plan isn't there anymore)
+function Test-ChangeStillApplied {
+    param($Change)
+    if ($null -eq $Change) { return $null }
+    switch ([string]$Change.Kind) {
+        'Reg' {
+            if ($null -eq $Change.NewExists) { return $null }
+            $now = Get-RegState $Change.Path $Change.Name
+            if ([bool]$Change.NewExists) {
+                if (-not $Change.NewKind) { return $null }
+                return [bool]($now.Exists -and $now.Kind -eq $Change.NewKind -and
+                              (Test-RegDataEqual $now.Value (ConvertTo-RegData $Change.NewValue $Change.NewKind) $Change.NewKind))
+            }
+            return (-not $now.Exists)
+        }
+        'Service' {
+            if ($null -eq $Change.NewStart) { return $null }
+            $now = Get-ServiceState $Change.Name
+            if ($null -eq $now) { return $null }
+            return ([int]$now.Start -eq [int]$Change.NewStart)
+        }
+        'Task' {
+            # Tweaks only ever disable tasks
+            if (-not (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue)) { return $null }
+            $t = $null
+            try { $t = Get-ScheduledTask -TaskPath $Change.TaskPath -TaskName $Change.TaskName -ErrorAction Stop | Select-Object -First 1 } catch {}
+            if ($null -eq $t) { return $null }
+            return ([string]$t.State -eq 'Disabled')
+        }
+        'Power' {
+            if (-not $Change.NewScheme) { return $null }
+            $cur = Get-ActivePowerScheme
+            if ($null -eq $cur) { return $null }
+            return ([string]$cur.Guid -eq [string]$Change.NewScheme)
+        }
+        'PowerValue' {
+            if ($null -eq $Change.NewAC) { return $null }
+            if (-not (Test-PowerSchemeListed $Change.Scheme)) { return $null }
+            $v = Get-PowerValueAC $Change.Scheme $Change.Sub $Change.Setting
+            if ($null -eq $v) { return $null }
+            return ([int64]$v -eq [int64]$Change.NewAC)
+        }
+        'Hibernate' {
+            if ($null -eq $Change.NewOn) { return $null }
+            return ((Get-HibernateOn) -eq [bool]$Change.NewOn)
+        }
+        default { return $null }
+    }
+    return $null
+}
+
+# One line saying what a changed-back setting is now, e.g. "HKCU\...\X is 1 (0x1) again"
+function Get-DriftText {
+    param($Change)
+    $back = $false
+    try { $back = [bool](Test-ChangeRestored $Change) } catch {}
+    # "again" = back to the value it had before the tweak; "now" = something else
+    $is = if ($back) { 'is {0} again' } else { 'is now {0}' }
+    switch ([string]$Change.Kind) {
+        'Reg' {
+            $label = Get-RegLabel $Change.Path $Change.Name
+            return ("$label " + ($is -f (Format-RegState (Get-RegState $Change.Path $Change.Name))))
+        }
+        'Service' {
+            $st = Get-ServiceState $Change.Name
+            $now = if ($st) { Format-StartType $st } else { 'missing' }
+            return ("service $($Change.Name) " + ($is -f $now))
+        }
+        'Task'  { return ("scheduled task $($Change.TaskPath)$($Change.TaskName) " + ($is -f 'enabled')) }
+        'Power' {
+            $cur = Get-ActivePowerScheme
+            $now = if ($cur) { $cur.Name } else { 'unknown' }
+            return ('the power plan ' + ($is -f $now))
+        }
+        'PowerValue' {
+            $what = switch ([string]$Change.Setting) { 'STANDBYIDLE' { 'Sleep after' } 'HIBERNATEIDLE' { 'Hibernate after' } default { [string]$Change.Setting } }
+            $now = Format-Timeout (Get-PowerValueAC $Change.Scheme $Change.Sub $Change.Setting)
+            return ("$what (plugged in) " + ($is -f $now))
+        }
+        'Hibernate' {
+            $now = if (Get-HibernateOn) { 'on' } else { 'off' }
+            return ('hibernation ' + ($is -f $now))
+        }
+        default { return [string](Get-ChangeDescription $Change) }
+    }
+}
+
+# Which applied tweaks did something change back? One object per tweak:
+# @{ Title; Count; Details = string[]; Build; Date }, in journal order (last applied last).
+# -Fast only reads the registry and services (no powercfg / Task Scheduler), for the PC report.
+function Get-TweakDrift {
+    param([switch]$Fast)
+    $journal = @(Get-TweakJournal)
+    if ($journal.Count -eq 0) { return }
+    $slow = @('Task', 'Power', 'PowerValue')
+
+    # When two tweaks touched the same setting, only the one applied LAST counts
+    $winner = @{}
+    for ($i = 0; $i -lt $journal.Count; $i++) {
+        $changes = @($journal[$i].Changes | Where-Object { $_ })
+        for ($j = 0; $j -lt $changes.Count; $j++) {
+            $id = [string]$changes[$j].Id
+            if (-not $id) { $id = [string](Get-ChangeId $changes[$j]) }
+            $winner[$id] = @{ Record = $i; Change = $j }
+        }
+    }
+
+    $result = New-Object System.Collections.Generic.List[object]
+    for ($i = 0; $i -lt $journal.Count; $i++) {
+        $r = $journal[$i]
+        $changes = @($r.Changes | Where-Object { $_ })
+        $details = New-Object System.Collections.Generic.List[string]
+        for ($j = 0; $j -lt $changes.Count; $j++) {
+            $c = $changes[$j]
+            $id = [string]$c.Id
+            if (-not $id) { $id = [string](Get-ChangeId $c) }
+            $w = $winner[$id]
+            if ($w.Record -ne $i -or $w.Change -ne $j) { continue }
+            if ($Fast -and ($slow -contains [string]$c.Kind)) { continue }
+            $applied = $null
+            try { $applied = Test-ChangeStillApplied $c } catch { $applied = $null }
+            if ($null -eq $applied -or $applied) { continue }
+            $text = ''
+            try { $text = [string](Get-DriftText $c) } catch { $text = [string]$c.Id }
+            $details.Add($text)
+        }
+        if ($details.Count -gt 0) {
+            $result.Add([pscustomobject]@{
+                Title = [string]$r.Title; Count = $details.Count; Details = $details.ToArray(); Build = $r.Build; Date = $r.Date
+            })
+        }
+    }
+    Write-Log ("DRIFT {0} of {1} tweak(s) changed back{2}" -f $result.Count, $journal.Count, $(if ($Fast) { ' (quick check)' } else { '' }))
+    return $result.ToArray()
+}
+
+# PC check-up: "Did Windows undo my tweaks?"
+function Invoke-DriftCheck {
+    Section "Did Windows undo my tweaks?"
+    $journal = @(Get-TweakJournal)
+    if ($journal.Count -eq 0) { Info "No tweaks applied yet."; return }
+    Info "Checking the $($journal.Count) tweak(s) you applied..."
+    $drift = @(Get-TweakDrift)
+    if ($drift.Count -eq 0) { Done "All your tweaks are still in place."; return }
+
+    $total = 0
+    foreach ($d in $drift) { $total += [int]$d.Count }
+    $names = @($drift | ForEach-Object { "$($_.Title) ($($_.Count))" }) -join ', '
+    Warn ("Windows changed back {0} setting(s) in {1} tweak(s): {2}" -f $total, $drift.Count, $names)
+
+    $curBuild = 0
+    if ($Script:Sys -and $Script:Sys.Build) { $curBuild = [int]$Script:Sys.Build } elseif ($OSBuild) { $curBuild = [int]$OSBuild }
+    $oldBuilds = @($drift | Where-Object { $_.Build -and $curBuild -and ([int]$_.Build -ne $curBuild) } |
+                   ForEach-Object { [int]$_.Build } | Sort-Object -Unique)
+    if ($oldBuilds.Count -gt 0) {
+        Info ("Your Windows was updated from build {0} to {1} since then - big updates often put settings back." -f ($oldBuilds -join '/'), $curBuild)
+    }
+    foreach ($d in $drift) {
+        Write-Host ""
+        Write-Host "   $($d.Title):" -ForegroundColor White
+        foreach ($line in @($d.Details)) { Write-Host "     - $line" -ForegroundColor Gray }
+    }
+
+    if (-not $Script:Sys) { $Script:Sys = Get-SystemProfile }
+    Initialize-Tweaks | Out-Null
+    $todo = @()
+    $cant = @()
+    foreach ($d in $drift) {
+        $t = @($Script:Tweaks | Where-Object { $_.Title -eq $d.Title -and ($null -eq $_.Show -or $_.Show) }) | Select-Object -First 1
+        if ($t) { $todo += $t } else { $cant += $d.Title }
+    }
+    if ($cant.Count -gt 0) {
+        Write-Host ""
+        foreach ($c in $cant) { Info "$c - can't re-apply (no longer applies to this PC)" }
+    }
+    if ($todo.Count -eq 0) { return }
+
+    $note = "Only puts back what the tweaks set. Undo still takes your PC back to how it was before."
+    if ($Script:Preview) { $note += "`nPreview mode: this only shows what would change." }
+    if (-not (Ask "Re-apply them?" 'REC' $note)) { Info "Nothing was changed."; return }
+
+    Write-Host ""
+    $done = @()
+    foreach ($t in $todo) { Invoke-Tweak $t; $done += $t.Title }
+
+    if (-not $Script:Preview) {
+        # A re-applied tweak can overlap a later one (e.g. both pick a power plan):
+        # re-apply, once, any other tweak that now shows up as changed back
+        $more = @()
+        foreach ($d in @(Get-TweakDrift)) {
+            if ($done -contains $d.Title) { continue }
+            $t = @($Script:Tweaks | Where-Object { $_.Title -eq $d.Title -and ($null -eq $_.Show -or $_.Show) }) | Select-Object -First 1
+            if ($t) { $more += $t }
+        }
+        foreach ($t in $more) { Invoke-Tweak $t; $done += $t.Title }
+    }
+
+    if ($Script:NeedsExplorerRestart) { Restart-Explorer }
+    Write-Host ""
+    if ($Script:Preview) { Done "Preview finished - nothing was changed."; return }
+    $left = @(Get-TweakDrift)
+    if ($left.Count -eq 0) { Done "All your tweaks are back in place." }
+    else {
+        $n = 0
+        foreach ($d in $left) { $n += [int]$d.Count }
+        Warn ("{0} setting(s) are still changed back: {1}. Windows or a policy (e.g. from your organization) keeps resetting them." -f $n, (@($left | ForEach-Object { $_.Title }) -join ', '))
+    }
+    if ($Script:NeedsReboot) { Info "Restart your PC so every change takes effect." }
+}
+
+# One line for the PC report's tips, or $null. Quick: registry and service reads only.
+function Get-DriftTip {
+    try {
+        if (@(Get-TweakJournal).Count -eq 0) { return $null }
+        $drift = @(Get-TweakDrift -Fast)
+        if ($drift.Count -eq 0) { return $null }
+        $n = 0
+        foreach ($d in $drift) { $n += [int]$d.Count }
+        return ("Windows changed back {0} setting(s) from {1} of your tweaks (big updates do that) - 'Did Windows undo my tweaks?' in PC check-up puts them back." -f $n, $drift.Count)
+    } catch { return $null }
+}
+
+function Test-TweakDrift {
+    param([switch]$RoundTrip)
+    $fail = 0
+    $check = {
+        param([bool]$Ok, [string]$Text)
+        Write-TestResult $Ok $Text
+        if ($Ok) { return 0 } else { return 1 }
+    }
+
+    # --- checking the real journal never crashes ---
+    $threw = $null
+    try { $null = @(Get-TweakDrift) } catch { $threw = $_.Exception.Message }
+    $fail += & $check ($null -eq $threw) ('Drift: checking the current undo journal does not throw ' + [string]$threw)
+    $threw = $null
+    $tip = 'not run'
+    try { $tip = Get-DriftTip } catch { $threw = $_.Exception.Message }
+    $fail += & $check (($null -eq $threw) -and ($null -eq $tip -or $tip -is [string])) 'Drift: PC report tip does not throw and returns text or nothing'
+
+    # --- Test-ChangeStillApplied on hand-made entries (only reads; the key never exists) ---
+    $missing = 'HKCU:\Software\LerxnaOptimizerDriftTest_' + [guid]::NewGuid().ToString('N')
+    $regId = ("Reg|{0}|{1}" -f $missing, 'Value').ToLower()
+    try {
+        $old = [pscustomobject]@{ Kind = 'Reg'; Path = $missing; Name = 'Value'; Existed = $false; OldKind = $null; OldValue = $null; CreatedKey = $null; Id = $regId }
+        $fail += & $check ($null -eq (Test-ChangeStillApplied $old)) 'Drift: a registry entry without New* fields (older journal) is "unknown"'
+        $svc = [pscustomobject]@{ Kind = 'Service'; Name = 'Spooler'; OldStart = 2; OldDelayed = $false; WasRunning = $true; Id = 'service|spooler' }
+        $fail += & $check ($null -eq (Test-ChangeStillApplied $svc)) 'Drift: a service entry without NewStart is "unknown"'
+        $others = @(
+            [pscustomobject]@{ Kind = 'Note'; Text = 'drift test'; Id = 'Note|drift test' }
+            [pscustomobject]@{ Kind = 'PowerSchemeCreated'; Guid = 'bf570316-d480-4f37-906e-fd5887f881c6'; Name = 'x' }
+            [pscustomobject]@{ Kind = 'Power'; OldScheme = $Script:BalancedScheme; OldName = 'Balanced' }
+            [pscustomobject]@{ Kind = 'PowerValue'; Scheme = $Script:BalancedScheme; Sub = 'SUB_SLEEP'; Setting = 'STANDBYIDLE'; OldAC = 0 }
+            [pscustomobject]@{ Kind = 'Hibernate'; WasOn = $true }
+        )
+        $unknown = @($others | Where-Object { $null -eq (Test-ChangeStillApplied $_) })
+        $fail += & $check ($unknown.Count -eq $others.Count) "Drift: notes, created plans and old power/hibernate entries are ""unknown"" ($($unknown.Count) of $($others.Count))"
+
+        $gone = [pscustomobject]@{ Kind = 'Reg'; Path = $missing; Name = 'Value'; Existed = $true; OldKind = 'DWord'; OldValue = 1; CreatedKey = $null; Id = $regId; NewExists = $false }
+        $fail += & $check ((Test-ChangeStillApplied $gone) -eq $true) 'Drift: a deleted value that is still missing counts as still applied'
+        $set = [pscustomobject]@{ Kind = 'Reg'; Path = $missing; Name = 'Value'; Existed = $false; OldKind = $null; OldValue = $null; CreatedKey = $null; Id = $regId
+                                  NewExists = $true; NewKind = 'DWord'; NewValue = 1 }
+        $r = Test-ChangeStillApplied $set
+        $fail += & $check (($null -ne $r) -and ($r -eq $false)) 'Drift: a set value that is missing now counts as changed back'
+    } catch {
+        $fail += & $check $false "Drift: Test-ChangeStillApplied crashed: $($_.Exception.Message)"
+    }
+
+    # --- Get-TweakDrift + Save-JournalChange on a throwaway journal file (no system changes) ---
+    $realJournal = $Script:JournalFile
+    $realRecord  = $Script:CurrentRecord
+    $fake = Join-Path $Script:DataDir ("drifttest_{0}.json" -f [guid]::NewGuid().ToString('N'))
+    try {
+        $Script:JournalFile = $fake
+        $mk = {
+            param([string]$Title, [bool]$Exists)
+            [pscustomobject]@{
+                Title = $Title; Date = '2026-01-01 00:00'; Explorer = $false; Build = 19045
+                Changes = @([pscustomobject]@{ Kind = 'Reg'; Path = $missing; Name = 'Value'; Existed = $false; OldKind = $null; OldValue = $null
+                                               CreatedKey = $null; Id = $regId; NewExists = $Exists; NewKind = 'DWord'; NewValue = 1 })
+            }
+        }
+        $wantSet  = & $mk 'Drift test A' $true     # wants the value set: it isn't -> changed back
+        $wantGone = & $mk 'Drift test B' $false    # wants it missing: it is -> fine
+
+        Save-TweakJournal @($wantSet, $wantGone)
+        $d = @(Get-TweakDrift)
+        $fail += & $check ($d.Count -eq 0) 'Drift: when two tweaks set the same value, only the last one counts (last one still applied)'
+
+        Save-TweakJournal @($wantGone, $wantSet)
+        $d = @(Get-TweakDrift)
+        $ok = ($d.Count -eq 1) -and ($d[0].Title -eq 'Drift test A') -and ([int]$d[0].Count -eq 1) -and (@($d[0].Details).Count -eq 1) -and
+              ([string]@($d[0].Details)[0] -like '*LerxnaOptimizerDriftTest_*')
+        $fail += & $check $ok 'Drift: when the last tweak was changed back it is reported with 1 setting and its registry path'
+        $tip = Get-DriftTip
+        $fail += & $check (($tip -is [string]) -and ($tip -match '1 setting')) "Drift: PC report tip shows the changed-back setting ($tip)"
+
+        $oldStyle = [pscustomobject]@{ Title = 'Drift test old'; Date = '2025-01-01 00:00'; Explorer = $false
+                                       Changes = @([pscustomobject]@{ Kind = 'Reg'; Path = $missing; Name = 'Value'; Existed = $false; OldKind = $null; OldValue = $null; CreatedKey = $null; Id = $regId }) }
+        Save-TweakJournal @($oldStyle)
+        $d = @(Get-TweakDrift)
+        $fail += & $check (($d.Count -eq 0) -and ($null -eq (Get-DriftTip))) 'Drift: a journal from an older version (no New* fields) reports nothing'
+
+        # Re-applying keeps the ORIGINAL old value and only refreshes the New* fields
+        $Script:CurrentRecord = [pscustomobject]@{ Title = 'Drift test A'; Date = 'x'; Explorer = $false; Build = $null
+                                                   Changes = @(@($wantSet.Changes)[0]) }
+        Save-JournalChange @{ Kind = 'Reg'; Path = $missing; Name = 'Value'; Existed = $true; OldKind = 'DWord'; OldValue = 7; CreatedKey = $null
+                              NewExists = $true; NewKind = 'DWord'; NewValue = 2 }
+        $rec = @(Get-TweakJournal | Where-Object { $_.Title -eq 'Drift test A' }) | Select-Object -First 1
+        $c = $null
+        if ($rec) { $c = @($rec.Changes | Where-Object { $_ }) }
+        $ok = ($null -ne $c) -and ($c.Count -eq 1) -and ($c[0].Existed -eq $false) -and ($null -eq $c[0].OldValue) -and ([int]$c[0].NewValue -eq 2)
+        $fail += & $check $ok 'Drift: re-applying a tweak keeps the original old value and updates the new one'
+    } catch {
+        $fail += & $check $false "Drift: journal checks crashed: $($_.Exception.Message)"
+    } finally {
+        $Script:CurrentRecord = $realRecord
+        $Script:JournalFile = $realJournal
+        Remove-Item -LiteralPath $fake -Force -ErrorAction SilentlyContinue
+    }
+
+    # --- the three engine fixes are in place ---
+    try {
+        $src = (Get-Command Set-PowerTimeoutAC -ErrorAction Stop).ScriptBlock.ToString()
+        $fail += & $check ($src -match "isn't available on this PC") 'Drift: unavailable sleep/hibernate timeouts are left alone'
+        $src = (Get-Command Set-PowerScheme -ErrorAction Stop).ScriptBlock.ToString()
+        $fail += & $check ($src -match "throw ""Couldn't switch") 'Drift: a refused power plan switch is a failure, not "not available"'
+        $src = (Get-Command Undo-Change -ErrorAction Stop).ScriptBlock.ToString()
+        $fail += & $check ($src -match 'BalancedScheme') 'Drift: Undo falls back to Balanced when the old power plan is gone'
+    } catch {
+        $fail += & $check $false "Drift: source checks crashed: $($_.Exception.Message)"
+    }
+
+    if (-not $RoundTrip) { return [int]$fail }
+
+    # --- -RoundTrip (CI, elevated, throwaway VM): apply, reset one setting, re-apply, undo ---
+    $backup     = "$($Script:JournalFile).before-drifttest"
+    $hadJournal = Test-Path -LiteralPath $Script:JournalFile
+    $moved      = $false
+    $oldPreview = $Script:Preview
+    $oldNeeds   = $Script:NeedsExplorerRestart
+    $nApplied   = $Script:Applied.Count
+    $nSkipped   = $Script:Skipped.Count
+    $nFailed    = $Script:Failed.Count
+    $candidates = @('Dark mode', 'Disable Sticky Keys popup')
+    try {
+        $Script:Preview = $false
+        if ($hadJournal) { Move-Item -LiteralPath $Script:JournalFile -Destination $backup -Force -ErrorAction Stop; $moved = $true }
+        if (-not $Script:Sys) { $Script:Sys = Get-SystemProfile }
+        Initialize-Tweaks | Out-Null
+
+        $tweak = $null; $rec = $null; $target = $null
+        foreach ($name in $candidates) {
+            $t = @($Script:Tweaks | Where-Object { $_.Title -eq $name -and ($null -eq $_.Show -or $_.Show) }) | Select-Object -First 1
+            if (-not $t) { continue }
+            Invoke-Tweak $t | Out-Null
+            $r = @(Get-TweakJournal | Where-Object { $_.Title -eq $name }) | Select-Object -First 1
+            if (-not $r) { continue }    # every value was already set on this machine: nothing journaled
+            $c = @($r.Changes | Where-Object { $_ -and $_.Kind -eq 'Reg' -and $_.NewExists -eq $true }) | Select-Object -First 1
+            if ($c) { $tweak = $t; $rec = $r; $target = $c; break }
+            Undo-TweakRecord $r | Out-Null
+        }
+
+        if (-not $tweak) {
+            Write-TestResult $true "Drift round trip: skipped (note: none of $($candidates -join ', ') changes anything on this machine)"
+        } else {
+            $title = $tweak.Title
+            $fail += & $check ($Script:Failed.Count -eq $nFailed) "Drift round trip: '$title' applied without failing"
+            $d0 = @(Get-TweakDrift)
+            $fail += & $check ($d0.Count -eq 0) "Drift round trip: right after applying '$title' nothing is reported as changed back"
+
+            # Pretend a Windows update put one setting back
+            $label = Get-RegLabel $target.Path $target.Name
+            if ($target.Existed) { Write-RegData $target.Path $target.Name (ConvertTo-RegData $target.OldValue $target.OldKind) $target.OldKind }
+            else { Remove-RegData $target.Path $target.Name }
+            $d1 = @(Get-TweakDrift)
+            $ok = ($d1.Count -eq 1) -and ($d1[0].Title -eq $title) -and ([int]$d1[0].Count -eq 1)
+            $fail += & $check $ok "Drift round trip: after resetting $label exactly that 1 setting of '$title' is reported"
+
+            $changesBefore = @($rec.Changes | Where-Object { $_ }).Count
+            Invoke-Tweak $tweak | Out-Null
+            $fail += & $check ($Script:Failed.Count -eq $nFailed) "Drift round trip: re-applying '$title' did not fail"
+            $d2 = @(Get-TweakDrift)
+            $fail += & $check ($d2.Count -eq 0) 'Drift round trip: after re-applying nothing is reported as changed back'
+
+            $rec2 = @(Get-TweakJournal | Where-Object { $_.Title -eq $title }) | Select-Object -First 1
+            $n2 = 0
+            if ($rec2) { $n2 = @($rec2.Changes | Where-Object { $_ }).Count }
+            $fail += & $check (($null -ne $rec2) -and ($n2 -eq $changesBefore)) "Drift round trip: re-applying added no extra journal entries ($n2 of $changesBefore)"
+            if ($rec2) {
+                $undoFails = Undo-TweakRecord $rec2
+                $bad = @(@($rec2.Changes | Where-Object { $_ }) | Where-Object { -not (Test-ChangeRestored $_) })
+                $fail += & $check (([int]$undoFails -eq 0) -and ($bad.Count -eq 0)) "Drift round trip: Undo after re-applying restores all $n2 original value(s)"
+                foreach ($b in $bad) { Write-Host "         not restored: $(Get-ChangeDescription $b)" -ForegroundColor Yellow }
+            }
+        }
+    } catch {
+        $fail += & $check $false "Drift round trip crashed: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"
+    } finally {
+        # Only touch the journal if the real one is safely aside (or there wasn't one)
+        if ($moved -or -not $hadJournal) {
+            try {
+                foreach ($r in @(Get-TweakJournal | Where-Object { $candidates -contains $_.Title })) { Undo-TweakRecord $r | Out-Null }
+            } catch {}
+            if ($moved -and (Test-Path -LiteralPath $backup)) {
+                Move-Item -LiteralPath $backup -Destination $Script:JournalFile -Force -ErrorAction SilentlyContinue
+            } elseif (-not $hadJournal -and @(Get-TweakJournal).Count -eq 0) {
+                Remove-Item -LiteralPath $Script:JournalFile -Force -ErrorAction SilentlyContinue
+            }
+        }
+        $Script:CurrentRecord = $null
+        $Script:Preview = $oldPreview
+        $Script:NeedsExplorerRestart = $oldNeeds
+        if ($Script:Applied.Count -gt $nApplied) { $Script:Applied.RemoveRange($nApplied, $Script:Applied.Count - $nApplied) }
+        if ($Script:Skipped.Count -gt $nSkipped) { $Script:Skipped.RemoveRange($nSkipped, $Script:Skipped.Count - $nSkipped) }
+        if ($Script:Failed.Count -gt $nFailed)   { $Script:Failed.RemoveRange($nFailed, $Script:Failed.Count - $nFailed) }
+    }
+
+    return [int]$fail
+}
+
+# ============================================================
 # SELF-TEST (run by GitHub Actions on a real Windows machine)
 #   -SelfTest              : scan + preview every tweak, change nothing
 #   -SelfTest -RoundTrip   : also APPLY every tweak, UNDO it, and check
@@ -4718,6 +5189,7 @@ function Invoke-SelfTest {
     $failures += [int](Test-HealthChecks)
     $failures += [int](Test-PerfSnapshot)
     $failures += [int](Test-CrashReport)
+    $failures += [int](Test-TweakDrift -RoundTrip:$RoundTrip)
 
     Write-Host ""
     if ($failures -eq 0) { Write-Host "SELF-TEST PASSED" -ForegroundColor Green; return 0 }
