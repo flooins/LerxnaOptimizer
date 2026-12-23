@@ -1331,6 +1331,12 @@ function Get-HealthChecks {
     $results = New-Object System.Collections.Generic.List[object]
     $add = { param($Status, $Text) $results.Add([pscustomobject]@{ Status = $Status; Text = $Text }) }
 
+    # Read the repair state once. Problems it reports (UAC off, Defender turned off
+    # by policy) get one WARN at the end with the "option 2 can fix this" hint,
+    # so the matching checks below skip their own WARN for them.
+    $repair = $null
+    try { $repair = Get-RepairState } catch { Write-Log "HEALTH repair state failed: $($_.Exception.Message)" }
+
     # ---- Disk health (SMART) ----
     try {
         $disksChecked = 0
@@ -1459,6 +1465,9 @@ function Get-HealthChecks {
         if ($avOn.Count -gt 0) {
             $verb = if ($avOn.Count -gt 1) { 'are' } else { 'is' }
             & $add 'OK' "Antivirus: $($avOn -join ', ') $verb on"
+        } elseif ($repair -and $repair.Defender) {
+            # A policy turned Defender off: the repair WARN at the end covers it
+            # (turning it on in Windows Security can't work while the policy is set)
         } elseif ($avGotData) {
             & $add 'WARN' 'No antivirus protection is turned on - turn on Microsoft Defender in Windows Security > Virus & threat protection'
         } else {
@@ -1516,16 +1525,19 @@ function Get-HealthChecks {
     } catch { Write-Log "HEALTH windows update check failed: $($_.Exception.Message)" }
 
     # ---- User Account Control (missing values = Windows default, which is on) ----
-    try {
-        $uacKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
-        $lua = Get-RegValue $uacKey 'EnableLUA'
-        $cpba = Get-RegValue $uacKey 'ConsentPromptBehaviorAdmin'
-        if ($null -ne $lua -and [int]$lua -eq 0) {
-            & $add 'WARN' "User Account Control is turned off - Store apps and many games won't start, and the PC is less protected"
-        } elseif ($null -ne $cpba -and [int]$cpba -eq 0) {
-            & $add 'WARN' 'UAC never asks before admin changes - less protected'
-        }
-    } catch { Write-Log "HEALTH uac check failed: $($_.Exception.Message)" }
+    # Skipped when the repair state already found it: its WARN at the end covers it
+    if (-not ($repair -and $repair.UAC)) {
+        try {
+            $uacKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+            $lua = Get-RegValue $uacKey 'EnableLUA'
+            $cpba = Get-RegValue $uacKey 'ConsentPromptBehaviorAdmin'
+            if ($null -ne $lua -and [int]$lua -eq 0) {
+                & $add 'WARN' "User Account Control is turned off - Microsoft Store apps and Game Pass games won't start, and the PC is less protected"
+            } elseif ($null -ne $cpba -and [int]$cpba -eq 0) {
+                & $add 'WARN' 'UAC never asks before admin changes - less protected'
+            }
+        } catch { Write-Log "HEALTH uac check failed: $($_.Exception.Message)" }
+    }
 
     # ---- Secure Boot / TPM (anti-cheat + Windows 11 needs) - info only ----
     if (($Script:Sys -and @($Script:Sys.GameLaunchers).Count -gt 0) -or ($Script:Sys -and $Script:Sys.IsWin11)) {
@@ -1603,8 +1615,15 @@ function Get-HealthChecks {
 
     # ---- Memory Integrity (HVCI) ----
     try {
-        $dg = Get-CimSafe 'Win32_DeviceGuard' -Namespace 'root/Microsoft/Windows/DeviceGuard' | Where-Object { $_ } | Select-Object -First 1
-        if ($dg -and (@($dg.SecurityServicesRunning) -contains 2)) {
+        # Reuse the PC scan's answer when there is one (saves a slow WMI query)
+        $hvciOn = $false
+        if ($Script:Sys -is [hashtable] -and $Script:Sys.ContainsKey('HvciRunning')) {
+            $hvciOn = [bool]$Script:Sys.HvciRunning
+        } else {
+            $dg = Get-CimSafe 'Win32_DeviceGuard' -Namespace 'root/Microsoft/Windows/DeviceGuard' | Where-Object { $_ } | Select-Object -First 1
+            $hvciOn = [bool]($dg -and (@($dg.SecurityServicesRunning) -contains 2))
+        }
+        if ($hvciOn) {
             & $add 'INFO' 'Memory Integrity (Core isolation) is on - more secure, but can cost a few % FPS in some games.'
         }
     } catch { Write-Log "HEALTH memory integrity check failed: $($_.Exception.Message)" }
@@ -1614,7 +1633,8 @@ function Get-HealthChecks {
     catch { Write-Log "HEALTH crash check failed: $($_.Exception.Message)" }
 
     # ---- Damage left by other optimizer / debloat tools (fixable in option 2) ----
-    try { foreach ($r in @(Get-RepairHealthChecks)) { if ($r) { $results.Add($r) } } }
+    # Only with the state read above, so a UAC/Defender problem is never reported twice
+    try { if ($repair) { foreach ($r in @(Get-RepairHealthChecks -State $repair)) { if ($r) { $results.Add($r) } } } }
     catch { Write-Log "HEALTH repair check failed: $($_.Exception.Message)" }
 
     return $results
@@ -2004,7 +2024,7 @@ function Initialize-Tweaks {
 
         @{ Cat = 'Fix problems found on your PC'; Title = 'Turn User Account Control back on'; Rec = $true; Reboot = $true; Show = [bool]$repair.UAC
            Q = 'Turn User Account Control (UAC) back on?'
-           Note = "With UAC off, Store apps and many games don't start. Needs a restart.$(Format-RepairFound $repair.UACDetails)"
+           Note = "With UAC off, Microsoft Store apps and Game Pass games won't start, and the PC is less protected. Needs a restart.$(Format-RepairFound $repair.UACDetails)"
            Action = { Invoke-RepairUAC } }
 
         @{ Cat = 'Fix problems found on your PC'; Title = 'Turn essential services back on'; Caution = $true; Reboot = $true; Show = [bool]$repair.Services
@@ -4056,7 +4076,25 @@ function Test-HealthChecks {
         $bad = @($results | Where-Object { -not $_ -or ($valid -notcontains [string]$_.Status) -or -not ([string]$_.Text).Trim() })
         Write-TestResult ($bad.Count -eq 0) "Every health result has an OK/WARN/INFO status and a message"
         if ($bad.Count) { $fails++ }
+
+        # The repair checks and the normal checks must not both report the same problem
+        $uacHits = @($results | Where-Object { $_ -and ([string]$_.Text) -match 'User Account Control|UAC' })
+        Write-TestResult ($uacHits.Count -le 1) "UAC is reported at most once ($($uacHits.Count) result(s))"
+        if ($uacHits.Count -gt 1) { $fails++ }
+        # Only WARNs count: an OK "Antivirus: ... is on" line is not a duplicate warning
+        $avHits = @($results | Where-Object { $_ -and [string]$_.Status -eq 'WARN' -and ([string]$_.Text) -match 'antivirus|Defender is turned off' })
+        Write-TestResult ($avHits.Count -le 1) "Missing antivirus is warned about at most once ($($avHits.Count) warning(s))"
+        if ($avHits.Count -gt 1) { $fails++ }
     }
+
+    # The repair check (Get-RepairOtherAV) and the health check share one productState decoder
+    $ok = $false
+    try {
+        $ok = ([bool](ConvertFrom-AvProductState 397568).RealTimeOn -eq $true) -and
+              ([bool](ConvertFrom-AvProductState 393472).RealTimeOn -eq $false)
+    } catch {}
+    Write-TestResult $ok 'AV productState decoder: 397568 = on, 393472 = off (used by both health and repair checks)'
+    if (-not $ok) { $fails++ }
 
     return [int]$fails
 }
@@ -5894,10 +5932,10 @@ function Get-RepairOtherAV {
             if (-not $av) { continue }
             $name = ([string]$av.displayName).Trim()
             if (-not $name -or $name -match 'Defender') { continue }
-            # productState: bits 12-15 = 1 means real-time protection is on.
-            # If it can't be read, assume the product is on (the safe choice).
+            # Same productState decoder as the health check. If it can't be read,
+            # assume the product is on (the safe choice).
             $on = $true
-            try { if ($null -ne $av.productState) { $on = (((([int64]$av.productState) -shr 12) -band 0xF) -eq 1) } } catch {}
+            try { if ($null -ne $av.productState) { $on = [bool](ConvertFrom-AvProductState ([int]$av.productState)).RealTimeOn } } catch {}
             if ($on) { $names += $name }
         }
     } catch {}
@@ -6046,7 +6084,14 @@ function Get-RepairHealthChecks {
         $hint = '(option 2 > Fix problems can fix this)'
         if ($State.WindowsUpdate) { $results.Add([pscustomobject]@{ Status = 'WARN'; Text = "Windows Update is turned off $hint" }) }
         if ($State.Defender)      { $results.Add([pscustomobject]@{ Status = 'WARN'; Text = "Microsoft Defender is turned off and no other antivirus is running $hint" }) }
-        if ($State.UAC)           { $results.Add([pscustomobject]@{ Status = 'WARN'; Text = "User Account Control (UAC) is turned off - Store apps and many games may not start $hint" }) }
+        if ($State.UAC) {
+            # UAC itself off (EnableLUA = 0), or only "never ask" for admins (ConsentPromptBehaviorAdmin = 0)
+            if ((@($State.UACDetails) -join ' ') -match 'EnableLUA') {
+                $results.Add([pscustomobject]@{ Status = 'WARN'; Text = "User Account Control (UAC) is turned off - Microsoft Store apps and Game Pass games won't start, and the PC is less protected $hint" })
+            } else {
+                $results.Add([pscustomobject]@{ Status = 'WARN'; Text = "User Account Control (UAC) never asks before admin changes - the PC is less protected $hint" })
+            }
+        }
         if ($State.Services)      { $results.Add([pscustomobject]@{ Status = 'WARN'; Text = "Windows services are disabled: $(@($State.DisabledServices) -join ', ') $hint" }) }
     } catch { Write-Log "REPAIR health check failed: $($_.Exception.Message)" }
     return $results
