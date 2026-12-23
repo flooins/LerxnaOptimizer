@@ -1375,6 +1375,9 @@ function Get-HealthChecks {
         if ($disksChecked -eq 0) { & $add 'INFO' "Disk health: Windows doesn't report it on this PC" }
     } catch { Write-Log "HEALTH disk check failed: $($_.Exception.Message)" }
 
+    # ---- Games on a hard disk (report only) ----
+    try { foreach ($r in @(Get-GameDriveHealthChecks)) { if ($r) { $results.Add($r) } } } catch { Write-Log "HEALTH game drive check failed: $($_.Exception.Message)" }
+
     # ---- GPU driver ----
     try {
         foreach ($g in @(Get-CimSafe 'Win32_VideoController')) {
@@ -2355,6 +2358,15 @@ function Initialize-Tweaks {
                Set-Reg $e 'EdgeShoppingAssistantEnabled' 0
                Set-Reg $e 'ShowRecommendationsEnabled' 0
                Set-Reg $e 'HideFirstRunExperience' 1
+           } }
+
+        @{ Cat = 'Privacy & Telemetry'; Title = 'Stop Chrome and Brave running in the background after you close them'
+           Show = [bool]((Test-BrowserInstalled 'chrome') -or (Test-BrowserInstalled 'brave')); Rec = $false
+           Q = 'Stop Google Chrome / Brave keeping apps running in the background after you close the browser?'
+           Note = "Turns off their background mode, so closing the last window really closes them.`nChrome/Brave will then show 'Managed by your organization' in their menu - that's how browser settings like this work. Undo removes it.`nDiscord has its own 'Minimize to tray' setting (Discord Settings > Windows Settings)."
+           Action = {
+               if (Test-BrowserInstalled 'chrome') { Set-Reg 'HKLM:\SOFTWARE\Policies\Google\Chrome' 'BackgroundModeEnabled' 0 }
+               if (Test-BrowserInstalled 'brave')  { Set-Reg 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave' 'BackgroundModeEnabled' 0 }
            } }
 
         # ---------------- ADS ----------------
@@ -10275,6 +10287,426 @@ function Test-PowerSavingTweak {
 }
 
 # ============================================================
+# GAMES ON A HARD DISK + BROWSER BACKGROUND APPS
+# ============================================================
+# Health check: game libraries (Steam, Epic, Xbox) that sit on a hard
+# disk (HDD) while the PC has an SSD. Read-only and fast: no folder
+# size scans, one storage lookup per drive letter.
+# Tweak helper: is Chrome / Brave installed?
+
+# Is this browser installed? Name is 'chrome' or 'brave'. Read-only.
+# Looks at App Paths (machine and per-user installs), then the usual install folders.
+function Test-BrowserInstalled {
+    param([string]$Name)
+    $n = ([string]$Name).Trim().ToLowerInvariant()
+    $folder = switch ($n) {
+        'chrome' { 'Google\Chrome\Application' }
+        'brave'  { 'BraveSoftware\Brave-Browser\Application' }
+        default  { '' }
+    }
+    if (-not $folder) { return $false }
+    $exe = "$n.exe"
+    foreach ($root in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths',
+                        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths',
+                        'HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths')) {
+        try {
+            $p = ([string](Get-RegValue "$root\$exe" '')).Trim().Trim('"')
+            if ($p -and (Test-FileExists $p)) { return $true }
+        } catch {}
+    }
+    foreach ($base in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA)) {
+        if (-not $base) { continue }
+        try { if (Test-FileExists (Join-Path (Join-Path $base $folder) $exe)) { return $true } } catch {}
+    }
+    return $false
+}
+
+# InstallLocation from the text of one Epic Games Launcher .item manifest (JSON), or ''
+# (pure function, unit-tested)
+function Get-EpicInstallLocation {
+    param([string]$JsonText)
+    if (-not $JsonText) { return '' }
+    try {
+        $o = $JsonText | ConvertFrom-Json -ErrorAction Stop
+        if ($o -and $o.InstallLocation) {
+            $p = ([string]$o.InstallLocation).Trim().Replace('/', '\')
+            if ($p.Length -gt 3) { $p = $p.TrimEnd('\') }
+            return $p
+        }
+    } catch {}
+    return ''
+}
+
+# Drive letter of a path ('D:'), or '' for UNC / relative paths (pure function)
+function Get-PathDriveLetter {
+    param([string]$Path)
+    if (([string]$Path) -match '^([A-Za-z]):') { return ($Matches[1].ToUpperInvariant() + ':') }
+    return ''
+}
+
+# 'HDD', 'SSD', 'USB' or 'Unknown' from a disk's media type and bus type.
+# Accepts the names Get-PhysicalDisk shows or the raw numbers (pure function, unit-tested).
+function ConvertTo-GameDriveMediaType {
+    param($MediaType, $BusType, $PhysicalBusType)
+    $buses = @(([string]$BusType).Trim(), ([string]$PhysicalBusType).Trim())
+    foreach ($b in $buses) {
+        if ($b -eq 'USB' -or $b -eq '7' -or $b -eq 'SD' -or $b -eq '12' -or $b -eq 'MMC' -or $b -eq '13') { return 'USB' }
+        # Storage Spaces, virtual disks (VHD) and iSCSI: the media type says nothing useful
+        if ($b -eq 'Spaces' -or $b -eq '16' -or $b -eq 'File Backed Virtual' -or $b -eq '15' -or
+            $b -eq 'Virtual' -or $b -eq '14' -or $b -eq 'iSCSI' -or $b -eq '9') { return 'Unknown' }
+    }
+    $m = ([string]$MediaType).Trim()
+    if ($m -eq 'HDD' -or $m -eq '3') { return 'HDD' }
+    if ($m -eq 'SSD' -or $m -eq '4' -or $m -eq 'SCM' -or $m -eq '5') { return 'SSD' }
+    foreach ($b in $buses) { if ($b -eq 'NVMe' -or $b -eq '17') { return 'SSD' } }
+    return 'Unknown'
+}
+
+# Media type and free space of one drive letter. $Cache (a hashtable) keeps the
+# answer per letter and the Get-PhysicalDisk list, so each is looked up once.
+function Get-GameDriveInfo {
+    param([string]$Letter, [hashtable]$Cache)
+    $L = ([string]$Letter).Trim().TrimEnd('\').TrimEnd(':').ToUpperInvariant()
+    if ($L -notmatch '^[A-Z]$') { return $null }
+    if ($null -ne $Cache -and $Cache.ContainsKey($L)) { return $Cache[$L] }
+    $info = [pscustomobject]@{ Drive = "$($L):"; MediaType = 'Unknown'; FreeGB = 0 }
+    try {
+        $di = New-Object System.IO.DriveInfo -ArgumentList "$($L):\"
+        if ($di.DriveType -eq [System.IO.DriveType]::Fixed -and $di.IsReady) {
+            $info.FreeGB = [int][math]::Floor([double]$di.AvailableFreeSpace / 1GB)
+            if ($Script:Has.Storage -and (Get-Command Get-Partition -ErrorAction SilentlyContinue) -and (Get-Command Get-Disk -ErrorAction SilentlyContinue)) {
+                $disk = Get-Partition -DriveLetter $L -ErrorAction Stop | Get-Disk -ErrorAction Stop | Select-Object -First 1
+                if ($disk) {
+                    $pds = @()
+                    if ($null -ne $Cache -and $Cache.ContainsKey('*pd')) { $pds = @($Cache['*pd']) }
+                    else {
+                        $pds = @(Get-PhysicalDisk -ErrorAction Stop)
+                        if ($null -ne $Cache) { $Cache['*pd'] = $pds }
+                    }
+                    $pd = @($pds | Where-Object { [string]$_.DeviceId -eq [string]$disk.Number }) | Select-Object -First 1
+                    if ($pd) { $info.MediaType = ConvertTo-GameDriveMediaType $pd.MediaType $disk.BusType $pd.BusType }
+                    elseif ([string]$disk.BusType -eq 'USB') { $info.MediaType = 'USB' }
+                }
+            }
+        }
+    } catch { Write-Log "GAMEDRIVE drive $L lookup failed: $($_.Exception.Message)" }
+    if ($null -ne $Cache) { $Cache[$L] = $info }
+    return $info
+}
+
+# Game library folders on this PC: Steam libraries, Epic games, Xbox app games.
+# Each: Source, Path, Drive ('D:'). Only folders that exist (and, for Steam and
+# Xbox, hold at least one game folder). Fast: no size scans.
+function Get-GameLibraryFolders {
+    $list = New-Object System.Collections.Generic.List[object]
+    $seen = @{}
+    $cands = New-Object System.Collections.Generic.List[object]
+
+    # Steam (the same libraries the disk-space scan uses)
+    try {
+        foreach ($common in @(Get-SteamGameFolders)) {
+            $hasGames = $false
+            try { $hasGames = @([System.IO.Directory]::GetDirectories($common)).Count -gt 0 } catch {}
+            if (-not $hasGames) { continue }
+            $root = ([string]$common) -replace '\\steamapps\\common\\?$', ''
+            if (-not $root) { $root = $common }
+            $cands.Add([pscustomobject]@{ Source = 'Steam'; Path = $root })
+        }
+    } catch { Write-Log "GAMEDRIVE Steam libraries failed: $($_.Exception.Message)" }
+
+    # Epic Games Launcher: one .item manifest (JSON) per installed game
+    try {
+        if ($env:ProgramData) {
+            $dir = Join-Path $env:ProgramData 'Epic\EpicGamesLauncher\Data\Manifests'
+            if ([System.IO.Directory]::Exists($dir)) {
+                foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter '*.item' -File -Force -ErrorAction SilentlyContinue)) {
+                    try {
+                        $loc = Get-EpicInstallLocation ([System.IO.File]::ReadAllText($f.FullName))
+                        if ($loc -and [System.IO.Directory]::Exists($loc)) { $cands.Add([pscustomobject]@{ Source = 'Epic'; Path = $loc }) }
+                    } catch {}
+                }
+            }
+        }
+    } catch { Write-Log "GAMEDRIVE Epic manifests failed: $($_.Exception.Message)" }
+
+    # Xbox app / Game Pass: X:\XboxGames on any fixed drive
+    try {
+        foreach ($d in @([System.IO.DriveInfo]::GetDrives())) {
+            try {
+                if ($d.DriveType -ne [System.IO.DriveType]::Fixed -or -not $d.IsReady) { continue }
+                $x = Join-Path $d.Name 'XboxGames'
+                if ([System.IO.Directory]::Exists($x) -and @([System.IO.Directory]::GetDirectories($x)).Count -gt 0) {
+                    $cands.Add([pscustomobject]@{ Source = 'Xbox'; Path = $x })
+                }
+            } catch {}
+        }
+    } catch { Write-Log "GAMEDRIVE Xbox folders failed: $($_.Exception.Message)" }
+
+    foreach ($c in $cands) {
+        $drive = Get-PathDriveLetter $c.Path
+        if (-not $drive) { continue }
+        $key = ([string]$c.Path).TrimEnd('\').ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        $list.Add([pscustomobject]@{ Source = $c.Source; Path = $c.Path; Drive = $drive })
+    }
+    return $list.ToArray()
+}
+
+# Advice for game folders on hard disks (pure function, unit-tested).
+#   $Libraries : objects with Drive ('D:'), MediaType ('HDD' / 'SSD' / ...), Path, Source
+#   $SsdDrives : objects with Drive and FreeGB, one per SSD drive
+# One item per hard disk that holds games. WARN only when an SSD has 100 GB or
+# more free (so the user can act on it now), otherwise INFO. Nothing for SSDs,
+# USB / network / unknown drives, or when there are no game folders.
+function Get-GameDriveAdvice {
+    param($Libraries, $SsdDrives)
+    $items = New-Object System.Collections.Generic.List[object]
+    $order = New-Object System.Collections.Generic.List[string]
+    $byDrive = @{}
+    foreach ($lib in @($Libraries)) {
+        if (-not $lib) { continue }
+        if ([string]$lib.MediaType -ne 'HDD') { continue }
+        $d = ([string]$lib.Drive).Trim().ToUpperInvariant()
+        if ($d -match '^[A-Z]$') { $d = "$($d):" }
+        if ($d -notmatch '^[A-Z]:$') { continue }
+        if (-not $byDrive.ContainsKey($d)) {
+            $byDrive[$d] = New-Object System.Collections.Generic.List[object]
+            $order.Add($d)
+        }
+        $byDrive[$d].Add($lib)
+    }
+    if ($order.Count -eq 0) { return $items.ToArray() }
+
+    $best = $null
+    foreach ($ssd in @($SsdDrives)) {
+        if (-not $ssd -or -not $ssd.Drive) { continue }
+        if ($byDrive.ContainsKey(([string]$ssd.Drive).ToUpperInvariant())) { continue }
+        if ($null -eq $best -or [double]$ssd.FreeGB -gt [double]$best.FreeGB) { $best = $ssd }
+    }
+
+    foreach ($d in $order) {
+        $libs = @($byDrive[$d])
+        $paths = New-Object System.Collections.Generic.List[string]
+        $sources = @{}
+        foreach ($l in $libs) {
+            $p = [string]$l.Path
+            if ($p -and -not ($paths -contains $p)) { $paths.Add($p) }
+            if ($l.Source) { $sources[[string]$l.Source] = $true }
+        }
+        $shown = @($paths | Select-Object -First 2)
+        $pathText = $shown -join ', '
+        if ($paths.Count -gt 2) { $pathText += " and $($paths.Count - 2) more" }
+        $where = if ($pathText) { "Games on $d ($pathText)" } else { "Games on $d" }
+
+        $hints = New-Object System.Collections.Generic.List[string]
+        if ($sources.ContainsKey('Steam')) { $hints.Add('Steam > Settings > Storage > Move') }
+        if ($sources.ContainsKey('Xbox'))  { $hints.Add('Xbox app > the game > Manage > Files > Move') }
+        if ($sources.ContainsKey('Epic'))  { $hints.Add('Epic: uninstall, then install again on the SSD') }
+        if ($hints.Count -eq 0) { $hints.Add('most launchers can move a game to another drive') }
+
+        $text = "$where are on a hard disk. Moving them to an SSD makes them load much faster ($($hints -join '; '))."
+        $status = 'INFO'
+        if ($best) {
+            $free = [int][math]::Floor([double]$best.FreeGB)
+            if ($free -ge 100) {
+                $status = 'WARN'
+                $text += " $($best.Drive) is an SSD with $free GB free."
+            } else {
+                $text += " $($best.Drive) is an SSD but has only $free GB free."
+            }
+        }
+        $items.Add([pscustomobject]@{ Status = $status; Text = $text })
+    }
+    return $items.ToArray()
+}
+
+# Health items (Status / Text) for games on a hard disk. Read-only, never throws.
+# -Libraries lets the self-test pass its own list (Source, Path, Drive).
+function Get-GameDriveHealthChecks {
+    param($Libraries)
+    $items = New-Object System.Collections.Generic.List[object]
+    try {
+        if ($PSBoundParameters.ContainsKey('Libraries')) { $libs = @($Libraries | Where-Object { $_ }) }
+        else { $libs = @(Get-GameLibraryFolders) }
+        if ($libs.Count -eq 0) { return $items.ToArray() }
+
+        $cache = @{}
+        $rows = New-Object System.Collections.Generic.List[object]
+        foreach ($lib in $libs) {
+            $info = Get-GameDriveInfo ([string]$lib.Drive) $cache
+            if (-not $info) { continue }
+            $rows.Add([pscustomobject]@{ Source = $lib.Source; Path = $lib.Path; Drive = $info.Drive; MediaType = $info.MediaType })
+        }
+        if (@($rows | Where-Object { $_.MediaType -eq 'HDD' }).Count -eq 0) { return $items.ToArray() }
+
+        # Only when games are on a hard disk: which fixed drives are SSDs, and how full
+        $ssds = New-Object System.Collections.Generic.List[object]
+        foreach ($d in @([System.IO.DriveInfo]::GetDrives())) {
+            try {
+                if ($d.DriveType -ne [System.IO.DriveType]::Fixed) { continue }
+                $info = Get-GameDriveInfo ([string]$d.Name) $cache
+                if ($info -and $info.MediaType -eq 'SSD') { $ssds.Add($info) }
+            } catch {}
+        }
+        foreach ($r in @(Get-GameDriveAdvice $rows.ToArray() $ssds.ToArray())) { if ($r) { $items.Add($r) } }
+    } catch {
+        Write-Log "GAMEDRIVE health check failed: $($_.Exception.Message)"
+    }
+    return $items.ToArray()
+}
+
+# Self-test: advice rules on made-up drives, Epic manifest parsing, the live
+# check, and the Chrome / Brave background tweak. Returns the failure count.
+function Test-GameDriveCheck {
+    $fail = 0
+    $check = {
+        param([bool]$Ok, [string]$Text)
+        Write-TestResult $Ok $Text
+        if ($Ok) { return 0 } else { return 1 }
+    }
+    $mkLib = { param($Drive, $Type, $Path, $Source) [pscustomobject]@{ Drive = $Drive; MediaType = $Type; Path = $Path; Source = $Source } }
+    $mkSsd = { param($Drive, $Free) [pscustomobject]@{ Drive = $Drive; MediaType = 'SSD'; FreeGB = $Free } }
+
+    # ---- Advice rules ----
+    try {
+        $hdd = @(& $mkLib 'D:' 'HDD' 'D:\SteamLibrary' 'Steam')
+        $roomy = @(& $mkSsd 'C:' 300)
+        $r = @(Get-GameDriveAdvice $hdd $roomy)
+        $t = if ($r.Count) { [string]$r[0].Text } else { '' }
+        $fail += & $check ($r.Count -eq 1 -and $r[0].Status -eq 'WARN' -and $t -match 'D:\\SteamLibrary' -and $t -match 'C: is an SSD with 300 GB free' -and $t -match 'Steam > Settings > Storage > Move') "Game drive: HDD games + SSD with 300 GB free -> one WARN naming D: and C: ($t)"
+
+        $r = @(Get-GameDriveAdvice $hdd @())
+        $fail += & $check ($r.Count -eq 1 -and $r[0].Status -eq 'INFO' -and [string]$r[0].Text -match 'hard disk') 'Game drive: HDD games, no SSD -> one INFO'
+
+        $r = @(Get-GameDriveAdvice $hdd @(& $mkSsd 'C:' 40))
+        $fail += & $check ($r.Count -eq 1 -and $r[0].Status -eq 'INFO' -and [string]$r[0].Text -match 'only 40 GB free') 'Game drive: HDD games, SSD with 40 GB free -> INFO'
+
+        $two = @((& $mkLib 'D:' 'HDD' 'D:\SteamLibrary' 'Steam'), (& $mkLib 'D:' 'HDD' 'D:\Epic Games\Fortnite' 'Epic'), (& $mkLib 'E:' 'HDD' 'E:\XboxGames' 'Xbox'))
+        $r = @(Get-GameDriveAdvice $two $roomy)
+        $fail += & $check ($r.Count -eq 2 -and @($r | Where-Object { $_.Status -eq 'WARN' }).Count -eq 2 -and [string]$r[0].Text -match 'Fortnite' -and [string]$r[1].Text -match 'E:\\XboxGames') 'Game drive: two hard disks -> one item each'
+
+        $r = @(Get-GameDriveAdvice @(& $mkLib 'C:' 'SSD' 'C:\Program Files (x86)\Steam' 'Steam') $roomy)
+        $fail += & $check ($r.Count -eq 0) 'Game drive: games on an SSD -> nothing'
+
+        $r = @(Get-GameDriveAdvice @((& $mkLib 'D:' 'Unspecified' 'D:\SteamLibrary' 'Steam'), (& $mkLib 'F:' 'Unknown' 'F:\Games' 'Epic'), (& $mkLib 'G:' 'USB' 'G:\SteamLibrary' 'Steam')) $roomy)
+        $fail += & $check ($r.Count -eq 0) 'Game drive: Unspecified / Unknown / USB drives -> nothing'
+
+        $r = @(Get-GameDriveAdvice @() @())
+        $fail += & $check ($r.Count -eq 0) 'Game drive: no game folders -> nothing'
+        $r = @(Get-GameDriveAdvice $null $null)
+        $fail += & $check ($r.Count -eq 0) 'Game drive: $null input -> nothing'
+    } catch {
+        Write-TestResult $false "Game drive: advice rules threw: $($_.Exception.Message)"
+        $fail++
+    }
+
+    # ---- Media type mapping ----
+    try {
+        $mt = @(
+            @('HDD', 'SATA', '', 'HDD'), @('SSD', 'NVMe', '', 'SSD'), @('3', '11', '', 'HDD'), @('4', '11', '', 'SSD'),
+            @('Unspecified', 'NVMe', '', 'SSD'), @('Unspecified', 'SATA', '', 'Unknown'), @('HDD', 'USB', '', 'USB'),
+            @('HDD', 'SATA', 'USB', 'USB'), @('SSD', 'Spaces', '', 'Unknown'), @('0', '8', '', 'Unknown'), @('', '', '', 'Unknown')
+        )
+        $ok = $true
+        foreach ($c in $mt) {
+            $got = ConvertTo-GameDriveMediaType $c[0] $c[1] $c[2]
+            if ($got -ne $c[3]) { $ok = $false; Write-Host "         media '$($c[0])' bus '$($c[1])'/'$($c[2])' -> '$got' (expected '$($c[3])')" }
+        }
+        $fail += & $check $ok 'Game drive: media / bus type mapping'
+        $ok = ((Get-PathDriveLetter 'd:\Games') -eq 'D:') -and ((Get-PathDriveLetter '\\server\share\Games') -eq '') -and ((Get-PathDriveLetter '') -eq '')
+        $fail += & $check $ok 'Game drive: drive letter of a path'
+    } catch {
+        Write-TestResult $false "Game drive: media type mapping threw: $($_.Exception.Message)"
+        $fail++
+    }
+
+    # ---- Epic manifest parsing ----
+    try {
+        $json = '{ "FormatVersion": 0, "DisplayName": "Fortnite", "InstallLocation": "D:\\Epic Games\\Fortnite", "LaunchExecutable": "FortniteGame/Binaries/Win64/FortniteLauncher.exe" }'
+        $got = Get-EpicInstallLocation $json
+        $fail += & $check ($got -eq 'D:\Epic Games\Fortnite') "Game drive: Epic manifest InstallLocation parsed ('$got')"
+        $got = Get-EpicInstallLocation '{ "InstallLocation": "E:/Games/Rocket League/" }'
+        $fail += & $check ($got -eq 'E:\Games\Rocket League') "Game drive: Epic forward slashes and trailing slash ('$got')"
+        $ok = ((Get-EpicInstallLocation 'not json {') -eq '') -and ((Get-EpicInstallLocation '') -eq '') -and ((Get-EpicInstallLocation '{ "DisplayName": "x" }') -eq '')
+        $fail += & $check $ok 'Game drive: broken / empty Epic manifests give no folder'
+    } catch {
+        Write-TestResult $false "Game drive: Epic parsing threw: $($_.Exception.Message)"
+        $fail++
+    }
+
+    # ---- Live check: well-formed and fast ----
+    try {
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $libs = @(Get-GameLibraryFolders)
+        $live = @(Get-GameDriveHealthChecks)
+        $sw.Stop()
+        $ok = $true
+        foreach ($l in $libs) { if (-not $l -or -not ([string]$l.Drive -match '^[A-Z]:$') -or -not $l.Path -or -not $l.Source) { $ok = $false } }
+        foreach ($h in $live) {
+            if (-not $h -or -not (@('OK', 'WARN', 'INFO') -contains [string]$h.Status) -or -not ([string]$h.Text)) { $ok = $false }
+        }
+        $fail += & $check $ok "Game drive: live check well-formed ($($libs.Count) game folder(s), $($live.Count) item(s))"
+        $fail += & $check ($sw.Elapsed.TotalSeconds -lt 15) ("Game drive: live check is fast ({0:N1} s)" -f $sw.Elapsed.TotalSeconds)
+        foreach ($h in $live) { Write-Host "         [$($h.Status)] $($h.Text)" }
+        $r = @(Get-GameDriveHealthChecks -Libraries @())
+        $fail += & $check ($r.Count -eq 0) 'Game drive: empty library list -> nothing'
+        $r = @(Get-GameDriveHealthChecks -Libraries @([pscustomobject]@{ Source = 'Steam'; Path = '\\server\games'; Drive = '' }))
+        $fail += & $check ($r.Count -eq 0) 'Game drive: network folder -> nothing'
+    } catch {
+        Write-TestResult $false "Game drive: live check threw: $($_.Exception.Message)"
+        $fail++
+    }
+
+    # ---- Chrome / Brave background tweak ----
+    $title = 'Stop Chrome and Brave running in the background after you close them'
+    try {
+        if (-not $Script:Sys) { $Script:Sys = Get-SystemProfile }
+        Initialize-Tweaks | Out-Null
+        $all = @($Script:Tweaks)
+        $idx = -1; $edgeIdx = -1
+        for ($i = 0; $i -lt $all.Count; $i++) {
+            if ($all[$i].Title -eq $title) { $idx = $i }
+            if ($all[$i].Title -eq 'Stop Edge running in the background') { $edgeIdx = $i }
+        }
+        $fail += & $check ($idx -ge 0) 'Browser background: tweak is in the tweak list'
+        if ($idx -ge 0) {
+            $t = $all[$idx]
+            $fail += & $check ($edgeIdx -ge 0 -and $idx -eq $edgeIdx + 1 -and $t.Cat -eq $all[$edgeIdx].Cat) 'Browser background: right after the Edge tweak, same category'
+            $expected = [bool]((Test-BrowserInstalled 'chrome') -or (Test-BrowserInstalled 'brave'))
+            $fail += & $check ($t.Show -is [bool] -and $t.Show -eq $expected) "Browser background: shown only when Chrome or Brave is installed (Show=$($t.Show))"
+            $fail += & $check ($t.Rec -eq $false -and -not $t.Interactive -and $t.Action -is [scriptblock]) 'Browser background: not recommended, not interactive'
+            $note = [string]$t.Note
+            $fail += & $check ($note -match 'Managed by your organization' -and $note -match 'Undo') 'Browser background: note explains the policy message and Undo'
+            $act = [string]$t.Action.ToString()
+            $ok = ($act -match [regex]::Escape("'HKLM:\SOFTWARE\Policies\Google\Chrome' 'BackgroundModeEnabled' 0")) -and
+                  ($act -match [regex]::Escape("'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave' 'BackgroundModeEnabled' 0")) -and
+                  ($act -match "Test-BrowserInstalled 'chrome'") -and ($act -match "Test-BrowserInstalled 'brave'") -and
+                  ($act -notmatch 'Discord')
+            $fail += & $check $ok 'Browser background: sets BackgroundModeEnabled = 0 for Chrome and Brave only'
+
+            # Preview must not throw or write the journal
+            $journalBefore = Test-Path -LiteralPath $Script:JournalFile
+            $wasPreview = $Script:Preview
+            $ok = $true
+            try {
+                $Script:Preview = $true
+                & $t.Action | Out-Null
+            } catch { $ok = $false; Write-Host "         preview threw: $($_.Exception.Message)" }
+            finally { $Script:Preview = $wasPreview }
+            if ((Test-Path -LiteralPath $Script:JournalFile) -ne $journalBefore) { $ok = $false }
+            $fail += & $check $ok 'Browser background: preview runs and changes nothing'
+        }
+        $fail += & $check (-not (Test-BrowserInstalled 'firefox') -and -not (Test-BrowserInstalled '')) 'Browser background: unknown browser names are never "installed"'
+    } catch {
+        Write-TestResult $false "Browser background: tweak check threw: $($_.Exception.Message)"
+        $fail++
+    }
+
+    return [int]$fail
+}
+
+# ============================================================
 # SELF-TEST (run by GitHub Actions on a real Windows machine)
 #   -SelfTest              : scan + preview every tweak, change nothing
 #   -SelfTest -RoundTrip   : also APPLY every tweak, UNDO it, and check
@@ -10478,6 +10910,7 @@ function Invoke-SelfTest {
     $failures += [int](Test-NetworkCheck)
     $failures += [int](Test-ThrottleCheck)
     $failures += [int](Test-PowerSavingTweak)
+    $failures += [int](Test-GameDriveCheck)
 
     Write-Host ""
     if ($failures -eq 0) { Write-Host "SELF-TEST PASSED" -ForegroundColor Green; return 0 }
