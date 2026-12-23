@@ -747,33 +747,8 @@ function Format-Timeout {
 # Sets how long until sleep/hibernate when plugged in (0 = never)
 function Set-PowerTimeoutAC {
     param([ValidateSet('STANDBYIDLE', 'HIBERNATEIDLE')][string]$Setting, [string]$Label, [int]$Seconds)
-    $scheme = Get-ActivePowerScheme
-    if (-not $scheme) { return }
-    $old = Get-PowerValueAC $scheme.Guid 'SUB_SLEEP' $Setting
-    # Hidden or unsupported here (e.g. Hibernate after, on a PC without hibernation): leave it alone
-    if ($null -eq $old) {
-        if ($Script:Preview) { Add-PreviewLine 'no change' "$Label isn't available on this PC" }
-        else { Write-Log "POWER $Setting isn't available on this PC, left unchanged" }
-        return
-    }
-    $same = ([int64]$old -eq $Seconds)
-    if ($Script:Preview) {
-        if ($same) { Add-PreviewLine 'no change' "$Label (plugged in) is already $(Format-Timeout $Seconds)" }
-        else       { Add-PreviewLine 'would set' "$Label (plugged in) = $(Format-Timeout $Seconds)   (now: $(Format-Timeout $old))" }
-        return
-    }
-    if ($same) { return }
-    powercfg /setacvalueindex $scheme.Guid SUB_SLEEP $Setting $Seconds | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        $Script:ChangeErrors++
-        Write-Log "POWER FAILED $Setting AC = $Seconds : powercfg exited with $LASTEXITCODE"
-        return
-    }
-    # Re-applying the active plan makes the new value take effect now
-    powercfg /setactive $scheme.Guid | Out-Null
-    if ($LASTEXITCODE -ne 0) { Write-Log "POWER $Setting AC was saved but re-applying the plan exited with $LASTEXITCODE" }
-    Save-JournalChange @{ Kind = 'PowerValue'; Scheme = $scheme.Guid; Sub = 'SUB_SLEEP'; Setting = $Setting; OldAC = $old; NewAC = $Seconds }
-    Write-Log "POWER $Setting AC = $Seconds (was: $old)"
+    # Any plugged-in power value goes through Set-PowerValueAC; these are in the Sleep subgroup
+    $null = Set-PowerValueAC 'SUB_SLEEP' $Setting $Label $Seconds
 }
 
 function Get-HibernateOn {
@@ -930,7 +905,7 @@ function Get-ChangeDescription {
         'Task'       { return "re-enable scheduled task $($Change.TaskPath)$($Change.TaskName)" }
         'Power'      { return "switch the power plan back to $($Change.OldName)" }
         'PowerSchemeCreated' { return "delete the '$($Change.Name)' power plan this created" }
-        'PowerValue' { return "set $($Change.Setting) (plugged in) back to $(Format-Timeout $Change.OldAC)" }
+        'PowerValue' { return "set $(Get-PowerValueLabel $Change.Setting) (plugged in) back to $(Format-PowerValue $Change.Setting $Change.OldAC)" }
         'Hibernate'  { return "turn hibernation back $(if ($Change.WasOn) { 'on' } else { 'off' })" }
         default      { return [string]$Change.Text }
     }
@@ -975,7 +950,7 @@ function Undo-Change {
         'PowerValue' {
             # The plan this value belonged to was deleted (a copy this app made): nothing to restore
             if (-not (Test-PowerSchemeListed $Change.Scheme)) { return }
-            powercfg /setacvalueindex $Change.Scheme $Change.Sub $Change.Setting $Change.OldAC | Out-Null
+            powercfg /setacvalueindex $Change.Scheme (Get-PowerValueSub $Change) $Change.Setting $Change.OldAC | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "powercfg exited with $LASTEXITCODE" }
             $cur = Get-ActivePowerScheme
             if ($cur) {
@@ -1047,7 +1022,7 @@ function Test-ChangeRestored {
         'PowerSchemeCreated' { return (-not (Test-PowerSchemeListed $Change.Guid)) }
         'PowerValue' {
             if (-not (Test-PowerSchemeListed $Change.Scheme)) { return $true }   # its plan was a copy that got deleted
-            return ((Get-PowerValueAC $Change.Scheme $Change.Sub $Change.Setting) -eq [int64]$Change.OldAC)
+            return ((Get-PowerValueAC $Change.Scheme (Get-PowerValueSub $Change) $Change.Setting) -eq [int64]$Change.OldAC)
         }
         'Hibernate'  { return ((Get-HibernateOn) -eq [bool]$Change.WasOn) }
         default      { return $true }
@@ -2193,6 +2168,12 @@ function Initialize-Tweaks {
                Set-Reg "$mm\Tasks\Games" 'Scheduling Category' 'High' 'String'
                Set-Reg "$mm\Tasks\Games" 'SFIO Priority' 'High' 'String'
            } }
+
+        @{ Cat = 'Gaming'; Title = 'Stop Windows powering down Wi-Fi and USB while plugged in'; Rec = $true
+           Show = [bool](Test-PowerSavingAvailable)
+           Q = 'Stop Windows putting Wi-Fi and USB devices to sleep to save power while plugged in?'
+           Note = "Fixes Wi-Fi lag spikes, controllers or headsets dropping out, and mice or keyboards falling asleep.`nOnly the plugged-in settings of your power plan change - battery settings stay the same."
+           Action = { Invoke-PowerSavingTweak } }
 
         @{ Cat = 'Gaming'; Title = 'Hardware-accelerated GPU scheduling'; Reboot = $true
            Show = ($s.Build -ge 19041 -and $s.HasDedicated)
@@ -4950,7 +4931,7 @@ function Test-ChangeStillApplied {
         'PowerValue' {
             if ($null -eq $Change.NewAC) { return $null }
             if (-not (Test-PowerSchemeListed $Change.Scheme)) { return $null }
-            $v = Get-PowerValueAC $Change.Scheme $Change.Sub $Change.Setting
+            $v = Get-PowerValueAC $Change.Scheme (Get-PowerValueSub $Change) $Change.Setting
             if ($null -eq $v) { return $null }
             return ([int64]$v -eq [int64]$Change.NewAC)
         }
@@ -4991,8 +4972,8 @@ function Get-DriftText {
             $text = 'the power plan ' + ($is -f $now)
         }
         'PowerValue' {
-            $what = switch ([string]$Change.Setting) { 'STANDBYIDLE' { 'Sleep after' } 'HIBERNATEIDLE' { 'Hibernate after' } default { [string]$Change.Setting } }
-            $now = Format-Timeout (Get-PowerValueAC $Change.Scheme $Change.Sub $Change.Setting)
+            $what = Get-PowerValueLabel $Change.Setting
+            $now = Format-PowerValue $Change.Setting (Get-PowerValueAC $Change.Scheme (Get-PowerValueSub $Change) $Change.Setting)
             $text = "$what (plugged in) " + ($is -f $now)
         }
         'Hibernate' {
@@ -5325,7 +5306,7 @@ function Test-TweakDrift {
 
     # --- the three engine fixes are in place ---
     try {
-        $src = (Get-Command Set-PowerTimeoutAC -ErrorAction Stop).ScriptBlock.ToString()
+        $src = (Get-Command Set-PowerValueAC -ErrorAction Stop).ScriptBlock.ToString()
         $fail += & $check ($src -match "isn't available on this PC") 'Drift: unavailable sleep/hibernate timeouts are left alone'
         $src = (Get-Command Set-PowerScheme -ErrorAction Stop).ScriptBlock.ToString()
         $fail += & $check ($src -match "throw ""Couldn't switch") 'Drift: a refused power plan switch is a failure, not "not available"'
@@ -9919,6 +9900,240 @@ function Test-ThrottleCheck {
 }
 
 # ============================================================
+# WI-FI + USB POWER SAVING (plugged in)
+# ============================================================
+# Windows can power down the Wi-Fi adapter and USB ports to save energy. On a plugged-in
+# PC that causes lag spikes and devices dropping out. This sets only the plugged-in (AC)
+# values of the active power plan; battery (DC) values are never touched.
+
+# The plugged-in power values this tweak sets: subgroup, setting, wanted AC value
+function Get-PowerSavingTargets {
+    return @(
+        # Wireless Adapter Settings > Power Saving Mode: 0 = Maximum Performance
+        @{ Sub = '19cbb8fa-5279-450e-9fac-8a3d5fedd0c1'; Setting = '12bbebe6-58d6-4636-95bb-3217ef867c1a'; Label = 'Wi-Fi power saving'; Value = 0 }
+        # USB settings > USB selective suspend: 0 = Disabled
+        @{ Sub = '2a737441-1930-4402-8d77-b2bebba308a3'; Setting = '48e6b7a6-50f5-4782-a5d4-53bb8f07e226'; Label = 'USB selective suspend'; Value = 0 }
+    )
+}
+
+# Subgroup of a PowerValue journal entry. Entries from older versions have none:
+# back then the only power values were the Sleep timeouts.
+function Get-PowerValueSub {
+    param($Change)
+    if ($Change -and $Change.Sub) { return [string]$Change.Sub }
+    return 'SUB_SLEEP'
+}
+
+# Plain name of a power setting, for the preview, Undo and drift lines
+function Get-PowerValueLabel {
+    param([string]$Setting)
+    switch ($Setting) {
+        'STANDBYIDLE'   { return 'Sleep after' }
+        'HIBERNATEIDLE' { return 'Hibernate after' }
+    }
+    foreach ($t in @(Get-PowerSavingTargets)) {
+        if ($t.Setting -eq $Setting) { return [string]$t.Label }
+    }
+    return $Setting
+}
+
+# A power value as text: timeouts as "never" / "30 min", the Wi-Fi and USB values by name
+function Format-PowerValue {
+    param([string]$Setting, $Value)
+    if ($null -eq $Value) { return 'unknown' }
+    $names = $null
+    switch ($Setting) {
+        'STANDBYIDLE'   { return (Format-Timeout $Value) }
+        'HIBERNATEIDLE' { return (Format-Timeout $Value) }
+        '12bbebe6-58d6-4636-95bb-3217ef867c1a' { $names = @('Maximum Performance', 'Low Power Saving', 'Medium Power Saving', 'Maximum Power Saving') }
+        '48e6b7a6-50f5-4782-a5d4-53bb8f07e226' { $names = @('Disabled', 'Enabled') }
+    }
+    $n = [int64]$Value
+    if ($names -and $n -ge 0 -and $n -lt $names.Count) { return [string]$names[[int]$n] }
+    return [string]$n
+}
+
+# The journal entry for a plugged-in power value, or $null when there was no old value
+# (the setting is missing or hidden here: nothing was changed, nothing to undo)
+function New-PowerValueRecord {
+    param([string]$Scheme, [string]$Sub, [string]$Setting, $OldAC, $NewAC)
+    if (-not $Scheme -or -not $Sub -or -not $Setting -or $null -eq $OldAC -or $null -eq $NewAC) { return $null }
+    return @{ Kind = 'PowerValue'; Scheme = $Scheme; Sub = $Sub; Setting = $Setting; OldAC = [int64]$OldAC; NewAC = [int64]$NewAC }
+}
+
+# Sets the plugged-in (AC) value of one power setting on the active plan.
+# $Sub / $Setting: a powercfg alias (SUB_SLEEP, STANDBYIDLE) or a GUID.
+# Returns $true if the setting exists here (changed, already set, or blocked), $false if it
+# is missing/hidden (then nothing is changed and nothing is journaled).
+function Set-PowerValueAC {
+    param([string]$Sub, [string]$Setting, [string]$Label, [int64]$Value)
+    if (-not $Label) { $Label = Get-PowerValueLabel $Setting }
+    $scheme = Get-ActivePowerScheme
+    if (-not $scheme) { return $false }
+    $old = Get-PowerValueAC $scheme.Guid $Sub $Setting
+    # Hidden or unsupported here (e.g. Hibernate after without hibernation, no Wi-Fi adapter): leave it alone
+    if ($null -eq $old) {
+        if ($Script:Preview) { Add-PreviewLine 'no change' "$Label isn't available on this PC" }
+        else { Write-Log "POWER $Setting isn't available on this PC, left unchanged" }
+        return $false
+    }
+    $same = ([int64]$old -eq $Value)
+    if ($Script:Preview) {
+        if ($same) { Add-PreviewLine 'no change' "$Label (plugged in) is already $(Format-PowerValue $Setting $Value)" }
+        else       { Add-PreviewLine 'would set' "$Label (plugged in) = $(Format-PowerValue $Setting $Value)   (now: $(Format-PowerValue $Setting $old))" }
+        return $true
+    }
+    if ($same) { return $true }
+    powercfg /setacvalueindex $scheme.Guid $Sub $Setting $Value | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        $Script:ChangeErrors++
+        Write-Log "POWER FAILED $Setting AC = $Value : powercfg exited with $LASTEXITCODE"
+        return $true
+    }
+    # Re-applying the active plan makes the new value take effect now
+    powercfg /setactive $scheme.Guid | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-Log "POWER $Setting AC was saved but re-applying the plan exited with $LASTEXITCODE" }
+    Save-JournalChange (New-PowerValueRecord $scheme.Guid $Sub $Setting $old $Value)
+    Write-Log "POWER $Setting AC = $Value (was: $old)"
+    return $true
+}
+
+# Does the active power plan have the Wi-Fi or the USB power saving setting?
+function Test-PowerSavingAvailable {
+    $scheme = Get-ActivePowerScheme
+    if (-not $scheme) { return $false }
+    foreach ($t in @(Get-PowerSavingTargets)) {
+        if ($null -ne (Get-PowerValueAC $scheme.Guid $t.Sub $t.Setting)) { return $true }
+    }
+    return $false
+}
+
+# The tweak: works on whatever plan is active (a built-in plan or one of our copies);
+# Undo puts each value back on that same plan.
+function Invoke-PowerSavingTweak {
+    $found = 0
+    foreach ($t in @(Get-PowerSavingTargets)) {
+        $ok = @(Set-PowerValueAC $t.Sub $t.Setting $t.Label $t.Value)
+        if ($ok.Count -and [bool]$ok[-1]) { $found++ }
+    }
+    if ($found -eq 0) {
+        throw (New-Object System.NotSupportedException "This PC's power plan has no Wi-Fi or USB power saving setting.")
+    }
+}
+
+function Test-PowerSavingTweak {
+    $fail = 0
+    $check = {
+        param([bool]$Ok, [string]$Text)
+        Write-TestResult $Ok $Text
+        if ($Ok) { return 0 } else { return 1 }
+    }
+    $wifiSub = '19cbb8fa-5279-450e-9fac-8a3d5fedd0c1'
+    $wifiSet = '12bbebe6-58d6-4636-95bb-3217ef867c1a'
+    $usbSet  = '48e6b7a6-50f5-4782-a5d4-53bb8f07e226'
+
+    # --- 1) old journal entries (no subgroup) still undo in the Sleep subgroup ---
+    try {
+        $oldStyle = [pscustomobject]@{ Kind = 'PowerValue'; Scheme = $Script:BalancedScheme; Setting = 'STANDBYIDLE'; OldAC = 1800 }
+        $fromJson = '{"Kind":"PowerValue","Scheme":"381b4222-f694-41f0-9685-ff5bb260df2e","Setting":"HIBERNATEIDLE","OldAC":0}' | ConvertFrom-Json
+        $newStyle = [pscustomobject]@{ Kind = 'PowerValue'; Scheme = $Script:BalancedScheme; Sub = $wifiSub; Setting = $wifiSet; OldAC = 2 }
+        $ok = ((Get-PowerValueSub $oldStyle) -eq 'SUB_SLEEP') -and ((Get-PowerValueSub $fromJson) -eq 'SUB_SLEEP')
+        $fail += & $check $ok 'Power saving: an old journal entry without a subgroup undoes as SUB_SLEEP'
+        $ok = ((Get-PowerValueSub $newStyle) -eq $wifiSub) -and ((Get-PowerValueSub @{ Kind = 'PowerValue'; Sub = 'SUB_SLEEP' }) -eq 'SUB_SLEEP')
+        $fail += & $check $ok 'Power saving: a journal entry with a subgroup keeps it'
+        foreach ($fn in @('Undo-Change', 'Test-ChangeRestored', 'Test-ChangeStillApplied', 'Get-DriftText')) {
+            $src = (Get-Command $fn -ErrorAction Stop).ScriptBlock.ToString()
+            $ok = ($src -match 'Get-PowerValueSub \$Change') -and ($src -notmatch '\$Change\.Sub\b')
+            $fail += & $check $ok "Power saving: $fn takes the subgroup from the journal entry (SUB_SLEEP if missing)"
+        }
+        $d1 = Get-ChangeDescription $oldStyle
+        $d2 = Get-ChangeDescription $newStyle
+        $ok = ($d1 -eq 'set Sleep after (plugged in) back to 30 min') -and ($d2 -eq 'set Wi-Fi power saving (plugged in) back to Medium Power Saving')
+        $fail += & $check $ok "Power saving: Undo describes old and new entries in plain words ($d1 / $d2)"
+    } catch {
+        $fail += & $check $false "Power saving: journal entry checks crashed: $($_.Exception.Message)"
+    }
+
+    # --- 2) the Sleep / Hibernate timeouts still write the same values ---
+    try {
+        $r = New-PowerValueRecord $Script:BalancedScheme 'SUB_SLEEP' 'STANDBYIDLE' ([int64]1800) 0
+        $ok = ($null -ne $r) -and ($r.Count -eq 6) -and ($r.Kind -eq 'PowerValue') -and ($r.Scheme -eq $Script:BalancedScheme) -and
+              ($r.Sub -eq 'SUB_SLEEP') -and ($r.Setting -eq 'STANDBYIDLE') -and ([int64]$r.OldAC -eq 1800) -and ([int64]$r.NewAC -eq 0)
+        $fail += & $check $ok 'Power saving: a Sleep timeout journal entry has the same fields as before'
+        $fail += & $check ($null -eq (New-PowerValueRecord $Script:BalancedScheme $wifiSub $wifiSet $null 0)) 'Power saving: a missing setting gives no journal entry'
+        $src = (Get-Command Set-PowerTimeoutAC -ErrorAction Stop).ScriptBlock.ToString()
+        $fail += & $check ($src -match "Set-PowerValueAC 'SUB_SLEEP' \`$Setting \`$Label \`$Seconds") 'Power saving: Set-PowerTimeoutAC passes SUB_SLEEP, its setting, label and seconds on unchanged'
+        $vs = @((Get-Command Set-PowerTimeoutAC).Parameters['Setting'].Attributes | Where-Object { $_ -is [System.Management.Automation.ValidateSetAttribute] } | ForEach-Object { $_.ValidValues })
+        $fail += & $check (($vs -contains 'STANDBYIDLE') -and ($vs -contains 'HIBERNATEIDLE') -and $vs.Count -eq 2) 'Power saving: Set-PowerTimeoutAC still only takes STANDBYIDLE / HIBERNATEIDLE'
+        $ok = ((Format-PowerValue 'STANDBYIDLE' 0) -eq 'never') -and ((Format-PowerValue 'HIBERNATEIDLE' 1800) -eq '30 min') -and
+              ((Format-PowerValue $wifiSet 0) -eq 'Maximum Performance') -and ((Format-PowerValue $usbSet 1) -eq 'Enabled') -and
+              ((Format-PowerValue $usbSet $null) -eq 'unknown') -and ((Format-PowerValue $wifiSet 9) -eq '9')
+        $fail += & $check $ok 'Power saving: timeouts, Wi-Fi and USB values are shown in plain words'
+        foreach ($fn in @('Set-PowerValueAC', 'Invoke-PowerSavingTweak', 'Set-PowerTimeoutAC')) {
+            $src = (Get-Command $fn -ErrorAction Stop).ScriptBlock.ToString()
+            $fail += & $check ($src -notmatch 'setdcvalueindex') "Power saving: $fn never touches battery (DC) values"
+        }
+    } catch {
+        $fail += & $check $false "Power saving: timeout checks crashed: $($_.Exception.Message)"
+    }
+
+    # --- 3) a setting that doesn't exist: skipped, no journal entry, no error (only reads) ---
+    $realJournal = $Script:JournalFile
+    $realRecord  = $Script:CurrentRecord
+    $realPreview = $Script:Preview
+    $realErrors  = $Script:ChangeErrors
+    $fake = Join-Path $Script:DataDir ("powersavetest_{0}.json" -f [guid]::NewGuid().ToString('N'))
+    try {
+        $Script:JournalFile = $fake
+        $Script:Preview = $false
+        $Script:CurrentRecord = [pscustomobject]@{ Title = 'Power saving test'; Date = 'x'; Explorer = $false; Changes = @(); Build = $null }
+        $res = @(Set-PowerValueAC ([guid]::NewGuid().ToString()) ([guid]::NewGuid().ToString()) 'Test setting' 0)
+        $ok = ($res.Count -ge 1) -and ($res[-1] -eq $false) -and (@($Script:CurrentRecord.Changes | Where-Object { $_ }).Count -eq 0) -and
+              (-not (Test-Path -LiteralPath $fake)) -and ($Script:ChangeErrors -eq $realErrors)
+        $fail += & $check $ok 'Power saving: a missing power setting is skipped without an error or a journal entry'
+    } catch {
+        $fail += & $check $false "Power saving: missing setting check crashed: $($_.Exception.Message)"
+    } finally {
+        $Script:JournalFile   = $realJournal
+        $Script:CurrentRecord = $realRecord
+        $Script:Preview       = $realPreview
+        $Script:ChangeErrors  = $realErrors
+        Remove-Item -LiteralPath $fake -Force -ErrorAction SilentlyContinue
+    }
+
+    # --- 4) the tweak itself ---
+    try {
+        if (-not $Script:Sys) { $Script:Sys = Get-SystemProfile }
+        if (-not $Script:Tweaks) { Initialize-Tweaks | Out-Null }
+        $tw = @($Script:Tweaks | Where-Object { $_.Title -eq 'Stop Windows powering down Wi-Fi and USB while plugged in' }) | Select-Object -First 1
+        $fail += & $check ($null -ne $tw) 'Power saving: the tweak exists'
+        if ($tw) {
+            $ok = ($tw.Cat -eq 'Gaming') -and ($tw.Rec -eq $true) -and ($tw.Show -is [bool]) -and -not $tw.Interactive -and
+                  ([string]$tw.Action -match 'Invoke-PowerSavingTweak') -and ([string]$tw.Note -match 'battery')
+            $fail += & $check $ok 'Power saving: tweak is in Gaming, recommended, non-interactive, and says battery is unchanged'
+        }
+        $targets = @(Get-PowerSavingTargets)
+        $ok = ($targets.Count -eq 2) -and (@($targets | Where-Object { [int64]$_.Value -ne 0 }).Count -eq 0) -and
+              ($targets[0].Setting -eq $wifiSet) -and ($targets[1].Setting -eq $usbSet)
+        $fail += & $check $ok 'Power saving: sets Wi-Fi to Maximum Performance and USB selective suspend to Disabled'
+        $scheme = Get-ActivePowerScheme
+        $have = @()
+        if ($scheme) {
+            foreach ($t in $targets) {
+                $v = Get-PowerValueAC $scheme.Guid $t.Sub $t.Setting
+                if ($null -ne $v) { $have += "$($t.Label) = $(Format-PowerValue $t.Setting $v)" } else { $have += "$($t.Label) missing" }
+            }
+        }
+        $avail = [bool](Test-PowerSavingAvailable)
+        $ok = ($null -eq $tw) -or ([bool]$tw.Show -eq $avail)
+        $fail += & $check $ok "Power saving: shown only when the active plan has a setting (shown: $avail; $($have -join ', '))"
+    } catch {
+        $fail += & $check $false "Power saving: tweak checks crashed: $($_.Exception.Message)"
+    }
+    return [int]$fail
+}
+
+# ============================================================
 # SELF-TEST (run by GitHub Actions on a real Windows machine)
 #   -SelfTest              : scan + preview every tweak, change nothing
 #   -SelfTest -RoundTrip   : also APPLY every tweak, UNDO it, and check
@@ -10106,6 +10321,7 @@ function Invoke-SelfTest {
     $failures += [int](Test-SlowNow)
     $failures += [int](Test-NetworkCheck)
     $failures += [int](Test-ThrottleCheck)
+    $failures += [int](Test-PowerSavingTweak)
 
     Write-Host ""
     if ($failures -eq 0) { Write-Host "SELF-TEST PASSED" -ForegroundColor Green; return 0 }
